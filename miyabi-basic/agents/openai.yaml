@@ -1,0 +1,4 @@
+interface:
+  display_name: "Miyabi Basics"
+  short_description: "Where to run programs on Miyabi: login, interactive node or batch job"
+  default_prompt: "Use $miyabi-basic to decide where to run this on Miyabi."

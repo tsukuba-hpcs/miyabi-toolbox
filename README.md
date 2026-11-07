@@ -15,6 +15,7 @@ experiment platforms.
 
 | Skill | Use it to | Ships |
 | --- | --- | --- |
+| [miyabi-basic](miyabi-basic/SKILL.md) | Decide where a program runs: light work on login nodes, quick single-node tests on an interactive node held by a subagent, long runs as miyabi-mcp batch jobs | `SKILL.md` only |
 | [miyabi-pbs-cmd](miyabi-pbs-cmd/SKILL.md) | **Deprecated (2026-11-05): use miyabi-mcp.** Kept as background on the `qstat`/`qsub` dialect, and for `context.py`, the guard the templates run inside jobs | `context.py` (host and allocation guard), `qstat_json.py` (jobs and history as JSON), qstat/qsub references |
 | [miyabi-pbs-shell-template](miyabi-pbs-shell-template/SKILL.md) | Write or fix `.pbs` scripts: single node, `torchrun`, Open MPI workers; modules, Python environments, storage, Accelerate, vLLM | Three templates in `assets/pbs/` and workload references |
 | [miyabi-pbs-goal-wakeup](miyabi-pbs-goal-wakeup/SKILL.md) | **Deprecated (2026-11-05): use miyabi-mcp notifications.** The earlier per-job poller that woke a Codex Goal or a Claude Code session | `job_wakeup.py` |
@@ -62,7 +63,7 @@ skills directory (`ln -sfn` also repoints existing links). The deprecated
 ```bash
 TOOLBOX=/absolute/path/to/miyabi-toolbox
 mkdir -p ~/.claude/skills ~/.codex/skills ~/.pi/agent/skills
-for skill in miyabi-pbs-shell-template miyabi-ml-experiment-platform; do
+for skill in miyabi-basic miyabi-pbs-shell-template miyabi-ml-experiment-platform; do
   ln -sfn "$TOOLBOX/$skill" ~/.claude/skills/"$skill"     # Claude Code
   ln -sfn "$TOOLBOX/$skill" ~/.codex/skills/"$skill"      # Codex
   ln -sfn "$TOOLBOX/$skill" ~/.pi/agent/skills/"$skill"   # pi
