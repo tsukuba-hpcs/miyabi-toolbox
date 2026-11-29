@@ -119,6 +119,7 @@ class ServerTests(FakePbsCase):
 class InstructionsTests(unittest.TestCase):
     def test_instructions_fit_what_pi_env_mcp_shows(self):
         self.assertLessEqual(len(server.INSTRUCTIONS), 2000)  # pi-env-mcp cuts a hosted server's instructions there
+        self.assertIn("end your turn", server.INSTRUCTIONS)
 
 
 if __name__ == "__main__":

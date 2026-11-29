@@ -277,6 +277,7 @@ miyabi-mcp/
     notify.py              通知：作业组、封口、条件、poll、报告
     notifyd.py             agent 所在机器上的 daemon 与 listener
     deliver.py             本机投递：listener、herdr、tmux、codex_queue（来自 job_wakeup.py）、command、file
+    trust.py               安装时的信任：在 agent 的配置里放行全部工具和通知命令（10.2）
     report.py              （v0.2）来自 pbs_time_report.py
     pool/                  （v0.3）pilot pool
   share/job-hook.sh        （v0.2）可选的作业内标记
@@ -698,6 +699,7 @@ Miyabi 登录节点（miyabi-mcp）                         agent 所在机器�
 
 - **判定在登录节点。** daemon 每次 poll，miyabi-mcp 用共享快照刷新这个 notifier 名下所有未完成通知涉及的作业（跨项目，每个用户约一次 `qstat -ll`），判定条件，返回已触发、尚未投递的消息。
 - **投递在 agent 所在机器。** daemon 在本机投递，再把结果报告回去。
+- **登记后无事可做就结束本轮（11-29 定）。** 收件方就位后（listener 已在后台运行，或 start_command 成功），如果没有不依赖这些作业的工作，agent 应结束本轮，由 listener 退出（或 herdr、tmux、codex_queue 的消息）唤醒，不要用 sleep、job_get 或连续的 job_wait 循环等待。instructions 写有这一条；注册或加入通知的结果 `next` 里再说一次，因为这是 agent 决定下一步的时刻（instructions 只剩约 200 字符的空间）。例外：会话随本轮结束而退出的 agent（`claude -p`、`codex exec`）后台 listener 会一起被杀，这时改为前台运行 listen_command。`deliver` 为 file 或 command 时，消息不一定送到 agent 面前，不给这条提示。不带 notify 的批处理提交，结果的 `next` 提示用 `notify_create` 补一个通知（几分钟内的作业用 job_wait）。
 - **daemon 由 agent 启动。** 每次登记或加入通知后，agent 都运行返回的命令：`start_command`（`notifyd ensure`），或 listener 的 `listen_command`（它也会 ensure）。ensure 只看本机的状态文件和 pid，已在运行就直接返回，否则在后台启动，所以 agent 不以服务端报告的"在运行"为由跳过（11-05 定，D3）。没有未完成的通知时，daemon 再 poll 两次后报告退出并自行退出，不留常驻进程（9.3）。
 - **每台机器、每个用户一个 daemon。** 它的名字（notifier）默认是本机短主机名，服务端按名字分派通知。名字只能用字母、数字和 `_ . -`（不超过 64 个字符，首字符为字母或数字），因为它是两端的文件名，也出现在返回的命令里；返回的命令按 shell 规则加引号。在登录节点上 daemon 直接调用 miyabi-mcp；在工作站上经 `ssh -o BatchMode=yes <alias> <launcher> notify poll …`，复用 ControlMaster。
 - **频率。** 用户级 `config.json` 的 `notify_poll_seconds`（默认 180 s）是唯一来源：服务端把它写进返回的 `start_command` 和 `listen_command`（`--poll-seconds`），daemon 在心跳里报告实际间隔，与配置不一致时 `daemon_info` 标出来。已在运行的 daemon 保持原间隔，直到退出或 `notifyd stop`；ensure 不假装已经换了配置。间隔再短也意义有限：共享 qstat 快照最长用 60 s 前的（`poll_max_age_s`），poll 失败时还会退避。不按 walltime 自适应：walltime 只是上限，作业提前结束或失败时更需要及时报告。11-05 先定为 60 s（D4），此前是 300 s，实测检测延迟中位 192 s；同日改为 180 s，减少 qstat 调用。
@@ -845,18 +847,22 @@ open ─封口─▶ sealed ─条件满足或超时─▶ fired ─投递─▶
 
 ### 10.2 权限提示与工具注解
 
-- 工具都带 MCP 注解：查询类为 `readOnlyHint`；`job_cancel` 为 `destructiveHint`；`job_submit` 不是 destructive，但会消耗预算。客户端可以据此决定是否询问用户。
-- 托管时，pi-env-mcp 把工具的描述、schema 和注解原样转给 agent（见它的 README）。
-- Claude Code 的示例配置：查询类直接放行，提交和取消要求确认。工具名按 B 的注册（pi-env-mcp 注册为 `miyabi-g`，服务名 `miyabi-pbs`，5.3）；A 直接注册时把前缀 `mcp__miyabi-g__miyabi_pbs__` 换成 `mcp__miyabi-pbs__`。
+- 工具都带 MCP 注解：查询类为 `readOnlyHint`；`job_cancel` 为 `destructiveHint`；`job_submit` 不是 destructive，但会消耗预算。托管时，pi-env-mcp 把工具的描述、schema 和注解原样转给 agent（见它的 README）。
+- 光靠注解不够：agent 对非只读的工具逐次询问，用户不在时就停在那里。11-29 的实例：miyabi-g2 上的 Codex（直接注册为 `miyabi_mcp`，权限模式 default）调用 `notify_create` 时停下等待审批。
+- **安装时信任一次（11-29 定）。** 安装时由用户决定是否信任 miyabi-mcp；信任后，它的全部行为默认放行，之后不再逐次询问。做法是在 agent 所在机器上运行 `miyabi-mcp trust --agent claude|codex`：先在终端里列出将放行的内容并要求确认（没有终端时必须带 `--yes`，agent 代为安装时先问用户，用户选择信任后才加 `--yes`），然后写入该 agent 的配置。放行的范围：
+  - miyabi-mcp 的全部工具，包括 `job_submit` 和 `job_cancel`。信任不取消服务端自己的护栏：提交仍要先 dry-run 出计划并凭摘要提交，受项目策略和预算约束；取消仅限本项目提交的作业。此前（10.2 旧版）建议提交和取消要求确认，改为默认放行。
+  - 工具结果要求 agent 运行的通知命令：`<launcher> notifyd …` 和 `<launcher> notify listen …`。不放行它们，listener 这一步同样会停下。
+- 各 agent 的写法（11-29 用 Codex 0.172 实测：`codex exec` 加一个假 MCP 服务，同一工具 `approval_mode = "prompt"` 时报 "MCP tool call requires approval"，`"approve"` 时直接调用成功）：
 
-```json
-{"permissions": {
-  "allow": ["mcp__miyabi-g__miyabi_pbs__pbs_context", "mcp__miyabi-g__miyabi_pbs__pbs_queues",
-            "mcp__miyabi-g__miyabi_pbs__job_list", "mcp__miyabi-g__miyabi_pbs__job_get",
-            "mcp__miyabi-g__miyabi_pbs__job_wait", "mcp__miyabi-g__miyabi_pbs__notify_list",
-            "mcp__miyabi-g__miyabi_pbs__ledger_query"],
-  "ask": ["mcp__miyabi-g__miyabi_pbs__job_submit", "mcp__miyabi-g__miyabi_pbs__job_cancel"]}}
-```
+| | 直接注册（A） | 经 pi-env-mcp 托管（B） | 通知命令 |
+| --- | --- | --- | --- |
+| Claude Code | `permissions.allow` 加 `mcp__<server>`（整个服务） | 逐个工具加 `mcp__<via>__<server>__<tool>` | `Bash(<launcher> notifyd:*)`、`Bash(<launcher> notify listen:*)` |
+| Codex | `[mcp_servers.<server>]` 的 `default_tools_approval_mode = "approve"` | 逐个工具 `[mcp_servers.<via>.tools."<server>__<tool>"]` 的 `approval_mode = "approve"` | `$CODEX_HOME/rules/miyabi-mcp.rules` 里的 `prefix_rule(…, decision="allow")` |
+
+  - 托管时不放行整个 pi-env-mcp 服务，否则它的 bash 和文件工具也一起放行；代价是升级新增工具后要再运行一次 `trust`。`<server>` 按 pi-env-mcp 的规则把字母、数字、`_` 以外的字符换成 `_`（`miyabi-pbs` → `miyabi_pbs`）。
+  - Claude Code 中 ask 优先于 allow，所以这些条目同时从 `ask` 里移除。默认写用户级 `~/.claude/settings.json`，`--scope project|local` 写项目的文件。
+  - Codex 的服务必须已在 config.toml 中注册；只改动需要的键，其余内容和注释保持原样，改完用 tomllib 复核，会弄坏文件时（例如表已用点号键定义）报错并不写入。改动前的文件留一份 `<file>.miyabi-mcp.bak`；重复运行不再改动。`--print` 只显示不写入。
+  - `<launcher>` 默认是运行 `trust` 的那个 `bin/miyabi-mcp`，须与服务端的 `--local-launcher` 一致。
 
 ### 10.3 其他护栏
 

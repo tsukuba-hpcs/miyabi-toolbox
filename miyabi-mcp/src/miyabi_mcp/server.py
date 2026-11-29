@@ -34,7 +34,8 @@ miyabi-mcp operates Miyabi PBS for this project: queries, submission, cancellati
   registration or join, run the command the result's `next` names on your own machine, even when the
   daemon seems to run. With deliver=listener (the default) only daemon.listen_command shows the message
   (Claude Code: Bash with run_in_background=true); daemon.start_command alone never does. One receiver
-  per notification: for two agents, two notifications. Meanwhile do work that does not need the jobs.
+  per notification: for two agents, two notifications. Meanwhile do work that does not need the jobs;
+  with none left, end your turn and let the message wake you.
   When notified, read the jobs with job_get, then notify_ack with the token of the final message.
 - Cancel only jobs this project submitted (job_cancel dry run first).
 - Interactive work: interactive_plan only prepares a checked plan; follow its description and `next`.
