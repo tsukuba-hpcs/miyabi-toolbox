@@ -702,6 +702,34 @@ class SessionLimitTests(NotifyCase):
         self.assertNotIn("reopen its master connection", message)  # it runs; it is full
 
 
+class IdleHintTests(NotifyCase):
+    """After submitting, an agent with nothing else to do ends its turn instead of waiting in a loop."""
+
+    def test_listener_next_says_end_the_turn_unless_the_session_ends_with_it(self):
+        first = self.submit(name="seed-0", notify={"name": "seeds", "expected": 2, "notifier": "testbox"})
+        for hint in (first["notify"]["next"],
+                     self.submit(name="seed-1", notify={"name": "seeds"})["notify"]["next"]):  # created, then joined
+            self.assertIn("end your turn", hint)
+            self.assertIn("repeated job_wait", hint)
+            self.assertIn("claude -p", hint)
+        made = self.ok_call("notify_create", {"job_ids": [self.submit(name="x")["job_id"]], "notifier": "testbox"})
+        self.assertIn("end your turn", made["next"])
+
+    def test_in_session_delivery_wakes_the_agent_but_a_file_does_not(self):
+        herdr = self.submit(notify={"notifier": HOST, "deliver": {"method": "herdr", "agent": "worker-1"}})
+        self.assertIn("end your turn: the message arrives in your session", herdr["notify"]["next"])
+        self.assertNotIn("claude -p", herdr["notify"]["next"])
+        inbox = self.project / "inbox.txt"
+        filed = self.submit(notify={"notifier": "laptop", "deliver": {"method": "file", "path": str(inbox)}})
+        self.assertNotIn("end your turn", filed["notify"]["next"])
+
+    def test_a_job_without_notification_is_pointed_at_notify_create(self):
+        plain = self.submit()
+        job_id = plain["job_id"]
+        self.assertIn(f'notify_create(job_ids=["{job_id}"]', plain["next"])
+        self.assertNotIn("next", self.submit(name="y", notify={"notifier": "testbox"}))
+
+
 if __name__ == "__main__":
     import unittest
 

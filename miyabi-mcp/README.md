@@ -84,6 +84,35 @@ result carries a `server_note`; restart the server to load the new code, since t
 it. Behind pi-env-mcp, either reconnect the host with its `hosts` tool (`reconnect: true`, which also closes that
 host's terminals) or restart the agent's pi-env-mcp.
 
+### Trust it once
+
+Agents ask before each MCP tool call they cannot classify as safe, so without this step an agent stops and
+waits for a person at every `notify_create` or `job_submit`. When you install miyabi-mcp, decide whether to
+trust it. If you do, run `trust` once on the agent's machine. It asks for confirmation, then approves every
+miyabi-mcp tool and the notification daemon commands (`<launcher> notifyd …`, `<launcher> notify listen …`)
+in that agent's config:
+
+```bash
+bin/miyabi-mcp trust --agent claude --via miyabi-g     # hosted: allows mcp__miyabi-g__miyabi_pbs__<each tool>
+bin/miyabi-mcp trust --agent codex --via miyabi-g      # per-tool approval_mode = "approve" + rules/miyabi-mcp.rules
+bin/miyabi-mcp trust --agent claude                    # registered directly as miyabi-pbs: allows mcp__miyabi-pbs
+bin/miyabi-mcp trust --agent codex --server miyabi_mcp # direct: default_tools_approval_mode = "approve"
+```
+
+- `--via` is the agent's name for pi-env-mcp; `--server` is this server's name, in pi-env-mcp (with `--via`)
+  or in the agent (default `miyabi-pbs`). With `--via`, only miyabi-mcp's tools are approved, not pi-env-mcp's
+  own `bash` and file tools, so re-run `trust` after an upgrade adds tools.
+- Claude Code: entries go into `permissions.allow` of `~/.claude/settings.json` (`--scope project|local`
+  for the project's files) and leave `ask`, which would otherwise win. Codex: `$CODEX_HOME/config.toml` (the
+  server must already be registered there) and `$CODEX_HOME/rules/miyabi-mcp.rules`. The previous file is kept
+  as `<file>.miyabi-mcp.bak`; a second run changes nothing. Restart the agent afterwards.
+- `--launcher` must match the server's `--local-launcher` when that names `bin/miyabi-mcp` by another path
+  (default: the `bin/miyabi-mcp` you run). `--print` shows the change and writes nothing.
+- Without a terminal it changes nothing unless given `--yes`. An agent installing miyabi-mcp asks the user
+  first and passes `--yes` only after they have chosen to trust it.
+- What trusting still leaves in place: every submission goes through a checked dry-run plan, the project policy
+  and its budget; `job_cancel` only cancels jobs this project submitted.
+
 ## Where things are written
 
 Nothing goes to `$HOME` on Miyabi. Everything a project keeps is under `<project>/.miyabi-mcp/` (mode 700,
@@ -309,6 +338,13 @@ own machine.
   notification `failed`, with the reason in `notify_list` (`failure`, `delivery`) and in `job_get`/`job_wait`;
   where herdr runs, the daemon also raises a herdr notification for the person at the machine.
   `notify_update(deliver=...)` on a failed notification delivers its final message again.
+
+Once the receiver runs, an agent with no work left that does not need the jobs ends its turn: the listener's
+exit (or the herdr, tmux or codex_queue message) wakes it. Waiting with `sleep`, `job_get` or one `job_wait`
+after another only spends turns. The `next` of a submission or `notify_create` says so. An agent whose
+session ends with its turn (`claude -p`, `codex exec`) cannot wait that way, since its background listener
+dies with it: it runs `listen_command` in the foreground instead. A submission without `notify` gets a `next`
+pointing at `notify_create`, since nothing will report that job.
 
 One notification has one receiver: the agent that submitted the jobs and will act on the result. A
 coordinator follows the jobs with `notify_list` and `job_get` rather than listening. When two agents must both

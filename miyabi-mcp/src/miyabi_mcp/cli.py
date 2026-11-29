@@ -116,6 +116,19 @@ def build_parser() -> argparse.ArgumentParser:
     notifyd = add("notifyd", help="the notification daemon on the agent's machine")
     notifyd.add_argument("action", choices=["ensure", "run", "status", "stop"])
     _daemon_options(notifyd)
+    trust = add("trust", help="after the user chooses to trust miyabi-mcp, approve all its tools in an agent's config "
+                "(on the agent's machine)")
+    trust.add_argument("--agent", required=True, choices=["claude", "codex"])
+    trust.add_argument("--server", default="miyabi-pbs",
+                       help="this server's name: in the agent's config, or in pi-env-mcp's when --via is given")
+    trust.add_argument("--via", help="the agent's name for the pi-env-mcp server that hosts this one (e.g. miyabi-g)")
+    trust.add_argument("--scope", default="user", choices=["user", "project", "local"],
+                       help="Claude Code settings file (default user: ~/.claude/settings.json)")
+    trust.add_argument("--config", help="Claude Code settings file, or Codex home, instead of the default")
+    trust.add_argument("--launcher", help="bin/miyabi-mcp as the server's commands name it (its --local-launcher); "
+                       "default this one")
+    trust.add_argument("--yes", action="store_true", help="skip the prompt: only after the user chose to trust it")
+    trust.add_argument("--print", dest="show_only", action="store_true", help="show the change, write nothing")
     return parser
 
 
@@ -135,6 +148,12 @@ def main(argv: list[str] | None = None) -> int:
                 return notifyd.run(options)
             return _emit({"ensure": notifyd.ensure_checked, "status": notifyd.status,
                           "stop": notifyd.stop}[args.action](options), args.pretty)
+        if args.command == "trust":
+            from .trust import trust
+
+            result = trust(args.agent, server=args.server, via=args.via, scope=args.scope, config_path=args.config,
+                           launcher=args.launcher, yes=args.yes, show_only=args.show_only)
+            return _emit(result, True)  # read by a person at install
         if args.command == "notify" and args.action == "listen":
             from .notifyd import listen
 

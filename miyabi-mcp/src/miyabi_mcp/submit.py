@@ -764,6 +764,11 @@ def submit(settings: Settings, args: dict, *, interactive_qsub=None) -> dict:
                   **joined)
     if reconciled:
         response["reconciled"] = True
+    if not plan.get("notify") and not plan["interactive"]:
+        response["next"] = (f"No notification covers {job_id}: nothing will tell you when it ends. For a job of "
+                            f"more than a few minutes create one now with notify_create(job_ids=[\"{job_id}\"], "
+                            "...) and run the command its result names; for a shorter one use job_wait. Do not "
+                            "wait with sleep or repeated job_get.")
     return response
 
 

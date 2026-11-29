@@ -186,18 +186,30 @@ def _open_count(store: Store, notifier: str) -> int:
     return sum(1 for n in _all(store.state) if n.get("notifier") == notifier and n["status"] in OPEN)
 
 
+# What an agent with nothing else to do should do once the receiver runs: stop, rather than wait in a loop.
+NO_LOOP = "Do not wait with sleep, job_get or repeated job_wait."
+IDLE_LISTENER = (" Once the listener runs, if no work remains that does not need these jobs, end your turn: the "
+                 f"listener wakes you when the message arrives. {NO_LOOP} If your session ends with the turn "
+                 "(claude -p, codex exec), run listen_command in the foreground instead.")
+IDLE_IN_SESSION = (" Once it has succeeded, if no work remains that does not need these jobs, end your turn: the "
+                   f"message arrives in your session. {NO_LOOP}")
+
+
 def _next_step(item: dict, created: bool) -> str:
-    if item["deliver"]["method"] != "listener":
+    method = item["deliver"]["method"]
+    if method != "listener":
+        # file and command deliver somewhere the agent may not be watching: no promise of a wake-up.
+        idle = IDLE_IN_SESSION if method in {"herdr", "tmux", "codex_queue"} else ""
         return ("Run daemon.start_command on the machine named by daemon.notifier now, even when a daemon seems "
-                "to be running: it is idempotent and starts one only when none runs there.")
+                "to be running: it is idempotent and starts one only when none runs there." + idle)
     if created:
         return ("Run daemon.listen_command on the machine named by daemon.notifier now (Claude Code: Bash with "
                 "run_in_background=true), even when a daemon already runs. With deliver=listener the message is "
                 "only written to that machine's inbox and only the listener shows it: start_command alone never "
-                "does. One receiver per notification: do not run a second listener for it.")
+                "does. One receiver per notification: do not run a second listener for it." + IDLE_LISTENER)
     return ("This job joined an existing notification. If its listener already runs, run daemon.start_command now "
             "(idempotent) instead of a second listener: one receiver per notification. Otherwise run "
-            "daemon.listen_command (Claude Code: run_in_background=true).")
+            "daemon.listen_command (Claude Code: run_in_background=true)." + IDLE_LISTENER)
 
 
 # -- create, join, update -----------------------------------------------------------------------------------------
