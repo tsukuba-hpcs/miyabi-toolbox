@@ -10,11 +10,14 @@ import copy
 import json
 import os
 import socket
+from contextlib import contextmanager, nullcontext
 from datetime import datetime
 from pathlib import Path
 from typing import Any, Iterator
+from urllib.parse import quote
 
 from .config import Settings
+from .storage import DATABASE, Database
 from .util import (Lock, MiyabiError, append_line, compact, digest_bytes, now_iso, read_json, read_lines,
                    short_id, write_json)
 
@@ -42,6 +45,21 @@ class Store:
         self.settings = settings
         self.state = settings.require_project()
         self.project_dir = settings.project_dir
+        self.database = Database(self.state) if (self.state / DATABASE).exists() else None
+
+    def transaction(self):
+        return self.database.transaction(write=True) if self.database else nullcontext()
+
+    def read_object(self, path: Path) -> dict | None:
+        if self.database:
+            return self.database.get(path.parent.name, path.stem)
+        return read_json(path)
+
+    def write_object(self, path: Path, body: dict) -> None:
+        if self.database:
+            self.database.put(path.parent.name, path.stem, body)
+        else:
+            write_json(path, body)
 
     # -- paths and locks --------------------------------------------------------------------------------------
     def submission_dir(self, submit_id: str) -> Path:
@@ -51,6 +69,8 @@ class Store:
         return self.state / "jobs" / job_num(job_id)
 
     def locator(self, job_id: str) -> str:
+        if self.database:
+            return f"miyabi-sqlite:{quote(str(self.state / DATABASE), safe='/')}#job={quote(job_id, safe='')}"
         return str(self.job_dir(job_id) / "record.json")
 
     def lock(self, name: str, timeout: float = 30) -> Lock:
@@ -61,16 +81,27 @@ class Store:
         submit_id = record["submit_id"]
         directory = self.submission_dir(submit_id)
         directory.mkdir(mode=0o700, parents=True)
-        write_json(directory / "record.json", record)
+        if self.database:
+            self.database.put("submissions", submit_id, record, insert=True)
+        else:
+            write_json(directory / "record.json", record)
         return directory
 
     def write(self, record: dict) -> None:
-        write_json(self.submission_dir(record["submit_id"]) / "record.json", record)
+        if self.database:
+            self.database.put("submissions", record["submit_id"], record)
+        else:
+            write_json(self.submission_dir(record["submit_id"]) / "record.json", record)
 
     def read_submission(self, submit_id: str) -> dict | None:
+        if self.database:
+            return self.database.get("submissions", submit_id)
         return read_json(self.submission_dir(submit_id) / "record.json")
 
     def bind(self, submit_id: str, job_id: str) -> None:
+        if self.database:
+            self.database.bind(submit_id, job_num(job_id))
+            return
         link = self.job_dir(job_id)
         link.parent.mkdir(parents=True, exist_ok=True)
         target = Path("..") / "submissions" / submit_id
@@ -81,9 +112,14 @@ class Store:
                 raise MiyabiError("ledger_conflict", f"job {job_id} is already bound to {os.readlink(link)}")
 
     def find(self, job_id: str) -> dict | None:
+        if self.database:
+            return self.database.find(job_num(job_id))
         return read_json(self.job_dir(job_id) / "record.json")
 
     def records(self) -> Iterator[dict]:
+        if self.database:
+            yield from (record for _, record in self.database.list("submissions"))
+            return
         for path in sorted((self.state / "submissions").glob("*/record.json")):
             record = read_json(path)
             if record:
@@ -91,7 +127,7 @@ class Store:
 
     def update(self, job_id: str, change) -> dict:
         """Read-modify-write one bound record under its job lock."""
-        with self.lock(f"job-{job_num(job_id)}"):
+        with self.transaction() if self.database else self.lock(f"job-{job_num(job_id)}"):
             record = self.find(job_id)
             if record is None:
                 raise MiyabiError("not_in_ledger", f"job {job_id} is not in this project's ledger")
@@ -122,7 +158,7 @@ class Store:
         kind = observation["kind"]
         if kind == "reconciled" and not (correction_of and note):
             raise MiyabiError("invalid_arguments", "a reconciled event needs correction_of and note (the evidence)")
-        with self.lock(f"job-{job_num(job_id)}"):
+        with self.transaction() if self.database else self.lock(f"job-{job_num(job_id)}"):
             record = self.find(job_id)
             if record is None:
                 raise MiyabiError("not_in_ledger", f"job {job_id} is not in this project's ledger")
@@ -165,10 +201,21 @@ class Store:
             if event.get("token") is not None:
                 record["token_reported"] = event["token"]
             self._commit(record, before, event)
+            if self.database and event["execution_state"] == "ended":
+                from .notify import evaluate_job
+
+                evaluate_job(self, job_id)
+            if self.database and event["execution_state"] == "ended":
+                self.stage_index({"type": "ended", "job_id": job_id, "outcome": event["outcome"],
+                                  "usage": event.get("usage"), "at": event["observed_at"]},
+                                 event["event_id"])
         if event["execution_state"] == "ended":
-            index_append(self.settings, {"type": "ended", "job_id": job_id, "project_dir": str(self.project_dir),
-                                         "outcome": event["outcome"], "usage": event.get("usage"),
-                                         "at": event["observed_at"]})
+            if self.database:
+                self.flush_index()
+            else:
+                index_append(self.settings, {"type": "ended", "job_id": job_id, "project_dir": str(self.project_dir),
+                                             "outcome": event["outcome"], "usage": event.get("usage"),
+                                             "at": event["observed_at"]})
         return event
 
     def note(self, job_id: str, kind: str, raw_state: str, **extra: Any) -> dict:
@@ -176,7 +223,7 @@ class Store:
 
         cancel_requested makes a later signal exit count as cancelled; cancel_failed (qdel refused) undoes that.
         """
-        with self.lock(f"job-{job_num(job_id)}"):
+        with self.transaction() if self.database else self.lock(f"job-{job_num(job_id)}"):
             record = self.find(job_id)
             if record is None:
                 raise MiyabiError("not_in_ledger", f"job {job_id} is not in this project's ledger")
@@ -202,6 +249,9 @@ class Store:
         append fails, the record is put back, so it never claims an event the log lacks.
         """
         self.write(record)
+        if self.database:
+            self.database.append_event(event)
+            return
         try:
             self._append_event(event)
         except BaseException:
@@ -210,6 +260,8 @@ class Store:
 
     def events(self, cursor: str | None = None, limit: int | None = None) -> tuple[list[dict], str | None]:
         """Events in append order from `cursor` ("YYYY-MM:<lines consumed>")."""
+        if self.database:
+            return self.database.events(cursor, limit)
         start_month, start_line = (cursor.split(":", 1) if cursor else ("", "0"))
         start_line_n = int(start_line)
         result: list[dict] = []
@@ -236,14 +288,40 @@ class Store:
         return self.state / "plans" / (plan_digest.split(":", 1)[-1][:32] + ".json")
 
 
+    def stage_index(self, entry: dict, key: str) -> None:
+        body = {"at": now_iso(), "project_dir": str(self.project_dir), **entry}
+        if self.database:
+            self.database.put("index-pending", key, {**body, "index_key": key})
+        else:
+            index_append(self.settings, body)
+
+    def flush_index(self) -> None:
+        if self.database is None:
+            return
+        with self.transaction():
+            entries = self.database.list("index-pending")
+            for _, entry in entries:
+                index_append(self.settings, entry)
+            self.database.delete("index-pending", [key for key, _ in entries])
+
+
 # -- user level ---------------------------------------------------------------------------------------------------
 
 def _user_lock(settings: Settings, name: str, timeout: float = 30) -> Lock:
     return Lock(settings.user_dir / "locks" / name, timeout=timeout)
 
 
-def submit_lock(settings: Settings) -> Lock:
-    return _user_lock(settings, "submit", timeout=120)
+@contextmanager
+def submit_lock(settings: Settings):
+    with _user_lock(settings, "submit", timeout=120):
+        registry = read_json(settings.user_dir / "projects.json", {}) or {}
+        projects = {Path(name) for name in (registry.get("projects") or {})}
+        if settings.project_dir:
+            projects.add(settings.project_dir)
+        for project in sorted(projects):
+            if (project / ".miyabi-mcp" / DATABASE).is_file():
+                Store(settings.with_project(str(project))).flush_index()
+        yield
 
 
 def register_project(settings: Settings) -> None:
@@ -260,7 +338,11 @@ def register_project(settings: Settings) -> None:
 def index_append(settings: Settings, entry: dict) -> None:
     entry = {"at": now_iso(), **entry}
     with _user_lock(settings, "index"):
-        append_line(settings.user_dir / "index" / f"{month(entry['at'])}.jsonl", compact(entry))
+        path = settings.user_dir / "index" / f"{month(entry['at'])}.jsonl"
+        key = entry.get("index_key")
+        if key and any(json.loads(line).get("index_key") == key for line in read_lines(path)):
+            return
+        append_line(path, compact(entry))
 
 
 def index_entries(settings: Settings) -> Iterator[dict]:

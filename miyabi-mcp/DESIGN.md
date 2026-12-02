@@ -1,5 +1,9 @@
 # miyabi-mcp 设计建议
 
+> 项目服务模式已实现 SQLite 台账、接收者绑定和 ACK 重投。其启动协议、导入和回滚流程
+> 以 [README 的 Project service and SQLite](README.md#project-service-and-sqlite) 为准。
+> 下文的 JSON 文件布局与独立 SSH 通知描述的是旧版文件台账模式。
+
 状态：草案，供讨论（2026-10-30）。本文只含设计，不含实现。"已验证"指在 Miyabi 上有实测记录；"未验证"指只有设计或离线测试。站点数字都带日期，会过时，决策前请重新查。
 
 ## 0. 摘要

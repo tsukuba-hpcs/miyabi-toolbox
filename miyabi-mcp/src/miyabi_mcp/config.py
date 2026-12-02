@@ -15,6 +15,7 @@ from dataclasses import dataclass, field, replace
 from pathlib import Path
 from typing import Any, Mapping
 
+from .project import Receiver
 from .util import MiyabiError, read_json, write_json
 
 STATE_NAME = ".miyabi-mcp"
@@ -52,6 +53,9 @@ class Settings:
     project_source: str
     config: dict = field(default_factory=dict)
     commands: dict = field(default_factory=dict)
+    project_service: bool = False
+    receiver: Receiver | None = None
+    project_exec: tuple[str, ...] = ()
 
     @property
     def state_dir(self) -> Path | None:

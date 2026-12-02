@@ -113,6 +113,66 @@ bin/miyabi-mcp trust --agent codex --server miyabi_mcp # direct: default_tools_a
 - What trusting still leaves in place: every submission goes through a checked dry-run plan, the project policy
   and its budget; `job_cancel` only cancels jobs this project submitted.
 
+## Project service and SQLite
+
+A pi-env-mcp project proxy can share one connection and one hosted miyabi-mcp across agents. Configure its
+remote launcher with `--local-launcher` pointing to the matching miyabi-mcp on the workstation, then let
+the proxy start `miyabi-mcp --project-dir /absolute/project serve --project-service`. A fresh project gets
+`.miyabi-mcp/ledger.sqlite3`. A populated file ledger requires the explicit cutover below. One project
+service holds a project lock for its lifetime. The ordinary server and CLI can still query legacy projects.
+
+The proxy authenticates its local sessions and replaces `params._meta["miyabi/session"]` with an object
+containing `version: 1`, `role: "agent"`, `receiver_id`, and `notifier_id`. IDs are stable, at most
+128 characters, and use letters, digits, dots, underscores, or hyphens, beginning with a letter or digit.
+The proxy can set `deliver` to a validated `codex_queue` route with a thread and local Unix socket.
+The default is `listener`. The trusted stdio parent owns this identity binding. The service checks the
+project and refuses a notification, plan, retry, or acknowledgment scoped to a different receiver.
+Every project-mode submission uses a stable `request_key`.
+
+Set `MIYABI_PROJECT_EXEC_JSON` in the remote server's launch environment to the workstation's argv
+prefix for `pi-env-mcp project-exec ... --`. Generated commands append the absolute remote launcher and
+arguments. Project-mode notifyd calls `notify poll --project-only --notifier ID`,
+`notify targets --project-only --notifier ID`, and
+`notify report --notifier ID --msg ID --attempt-id ID --outcome JSON` through that prefix.
+The commands put `--project-dir` before the remote subcommand. The same transport carries ledger export. The broker can read `project_service.poll_seconds` from
+`pbs_context(include_pbs=false)` using metadata with `version: 1`, `role: "notifier"`, and `notifier_id`.
+It can supervise `notifyd run --idle-polls 0` from startup so notification delivery does not depend on
+the submitting agent surviving long enough to start a listener. Pass the actual parent PID as
+`MIYABI_NOTIFYD_PARENT_PID` to that project daemon. It exits when reparented, leaving in-flight leases
+available for recovery. Project-exec used by a notifier attaches to a running broker.
+
+Each final message carries the original notification ID, stable message ID, and ACK token. Only
+`notify_ack(id=..., msg_id=..., ack_token=...)` by the bound receiver closes it. The server leases due
+messages and retries unacknowledged finals with backoff. Repeated delivery can occur across crashes.
+Use its stable message ID when deciding whether to repeat downstream work. The workstation keeps a
+rebuildable SQLite record of delivery attempts and a receiver-specific listener inbox. Existing tmux,
+Herdr, command and file adapters remain available to file-ledger projects. Project mode uses the Claude
+listener or Codex queue.
+
+### Cut over an existing project
+
+1. Test with a copy of the project. Stop old MCP servers, CLI writers, interactive launches, and all
+   legacy notification pollers that can reach it. Keep a consistent backup of the project state files.
+2. Run `miyabi-mcp --project-dir "$PROJECT" ledger-storage migrate` on the login node. It imports
+   submissions, job bindings, event positions, request keys, saved plans, and notifications into a private
+   database and checks it before publication. Scripts, output files, and `MIYABI_JOB_RECORD` directories
+   stay in place. Original files are retained for rollback. Historical event locators stay byte-stable.
+   New SQLite records use opaque `miyabi-sqlite:` locators and are read through the tools.
+3. Check counts, current records, event cursors, pending submissions, and notifications before restarting
+   writers. Imported final deliveries remain unconfirmed unless already acknowledged. Use the operator CLI
+   `notify claim --id ID --receiver-id ID --notifier ID --deliver JSON` to bind an imported notification
+   to a verified receiver. Add `--transfer` only for an explicit reassignment. This rotates the ACK token
+   and preserves the message ID and history.
+4. Before the SQLite ledger accepts writes, `ledger-storage rollback` restores the file backend and
+   retains the imported database. After a write, the command refuses to select the older files. Recover
+   from the current database and reconcile PBS submissions before considering any manual export or
+   downgrade. Changing the pi-env transport is independent of this storage cutover.
+
+SQLite uses DELETE journaling and an application lock for both reads and writes, including journal
+recovery. The user-level submit lock and ownership index remain cross-project. Qualification on the
+target Lustre mount requires isolated concurrency and abrupt-process-exit tests, plus checks of the
+records and event history after recovery. See the [SQLite network filesystem guidance](https://sqlite.org/useovernet.html).
+
 ## Where things are written
 
 Nothing goes to `$HOME` on Miyabi. Everything a project keeps is under `<project>/.miyabi-mcp/` (mode 700,

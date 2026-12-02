@@ -9,6 +9,7 @@ reported. daemon_info derives the daemon's state from it.
 
 from __future__ import annotations
 
+import re
 import shlex
 import time
 from collections import Counter
@@ -17,6 +18,8 @@ from pathlib import Path
 
 from . import deliver as delivery, observe
 from .config import LAUNCHER, NOTIFY_POLL_SECONDS, STATE_NAME, Settings
+from .project import delivery_target
+from .storage import DATABASE
 from .ledger import Store, host
 from .util import (Lock, MiyabiError, check_notifier, compact, now, now_iso, ok, parse_duration, read_json,
                    seconds_to_hms, short_id, write_json)
@@ -35,6 +38,9 @@ STATE_TEXT = {"never": "has never polled", "idle_exited": "exited after polling 
                                                   "connection is down)"}
 
 
+NOTIFICATION_ID = re.compile(r"N-[0-9]{8}-[0-9]{6}-[0-9a-f]{4,12}")
+
+
 # -- storage ----------------------------------------------------------------------------------------------------
 
 def _path(state: Path, notification_id: str) -> Path:
@@ -43,31 +49,41 @@ def _path(state: Path, notification_id: str) -> Path:
 
 def _load(store: Store, key: str) -> dict:
     """A notification by id, or by name: the open one of that name, else the latest fired one."""
-    found = read_json(_path(store.state, key)) if key.startswith("N-") else None
+    found = store.read_object(_path(store.state, key)) if NOTIFICATION_ID.fullmatch(key) else None
     if found is None:
-        found = _named(store.state, key, "open") or _named(store.state, key, "fired")
-    if found is None:
-        raise MiyabiError("not_found", f"no notification {key} in this project")
+        found = _named(store, key, "open") or _named(store, key, "fired")
+    if found is None or not _visible(store, found):
+        raise MiyabiError("not_found", f"no notification {key} for this receiver in this project")
     return found
 
 
-def _named(state: Path, name: str, status: str) -> dict | None:
-    """The latest notification called `name` with this status (ids sort by creation time)."""
-    found = [n for n in _all(state) if name and n.get("name") == name and n["status"] == status]
+def _named(store: Store, name: str, status: str) -> dict | None:
+    if not name:
+        return None
+    found = [n for n in _all(store) if n.get("name") == name and n["status"] == status and _visible(store, n)]
     return found[-1] if found else None
 
 
-def _all(state: Path) -> list[dict]:
-    return [n for n in (read_json(p) for p in sorted((state / "notifications").glob("N-*.json"))) if n]
+def _visible(store: Store, item: dict) -> bool:
+    identity = store.settings.receiver
+    if identity:
+        return item.get("receiver_id") == identity.receiver_id and item["notifier"] == identity.notifier_id
+    return not item.get("receiver_id")
+
+
+def _all(store: Store) -> list[dict]:
+    if store.database:
+        return [item for _, item in store.database.list("notifications")]
+    return [n for n in (read_json(p) for p in sorted((store.state / "notifications").glob("N-*.json"))) if n]
 
 
 def _update(store: Store, notification_id: str, change) -> dict:
-    with store.lock(f"notify-{notification_id}"):
-        item = read_json(_path(store.state, notification_id))
+    with store.transaction() if store.database else store.lock(f"notify-{notification_id}"):
+        item = store.read_object(_path(store.state, notification_id))
         if item is None:
             raise MiyabiError("not_found", f"no notification {notification_id}")
         change(item)
-        write_json(_path(store.state, notification_id), item)
+        store.write_object(_path(store.state, notification_id), item)
         return item
 
 
@@ -98,10 +114,12 @@ def poll_seconds(settings: Settings) -> int:
 def export_command(settings: Settings, project_dir: Path | str, notifier: str | None = None) -> str:
     """A command for the agent's machine that prints this project's smooth-research JSONL (data never passes
     through the model). `notifier` names the agent's machine; on another machine the command goes over ssh."""
-    local = shlex.join([str(LAUNCHER), "--project-dir", str(project_dir), "ledger", "--format", "smooth-research",
-                        "--jsonl"])
+    argv = [str(LAUNCHER), "--project-dir", str(project_dir), "ledger", "--format", "smooth-research", "--jsonl"]
+    if settings.project_exec:
+        return shlex.join([*settings.project_exec, *argv])
+    local = shlex.join(argv)
     notifier = notifier or settings.config.get("notifier")
-    if not notifier or notifier == host():
+    if settings.project_service or not notifier or notifier == host():
         return local
     # ssh joins its arguments into one remote command line: `local` is quoted for that shell.
     ssh = ["ssh", "-T", "-o", "BatchMode=yes", settings.config.get("remote_alias", "miyabi-g")]
@@ -109,6 +127,15 @@ def export_command(settings: Settings, project_dir: Path | str, notifier: str | 
 
 
 def _command(settings: Settings, notifier: str, action: list[str]) -> str:
+    if settings.project_service:
+        launcher = settings.config.get("local_launcher", "miyabi-mcp")
+        argv = [launcher, *action, "--notifier", notifier, "--poll-seconds", str(poll_seconds(settings)),
+                "--remote-launcher", str(LAUNCHER), "--remote-project-dir", str(settings.project_dir)]
+        if settings.project_exec:
+            argv.extend(["--project-exec-json", compact(list(settings.project_exec))])
+        if action[:2] == ["notify", "listen"] and settings.receiver:
+            argv.extend(["--receiver-id", settings.receiver.receiver_id])
+        return shlex.join(argv)
     local = notifier == host()
     launcher = str(LAUNCHER) if local else settings.config.get("local_launcher", "miyabi-mcp")
     remote = [] if local else ["--remote", settings.config.get("remote_alias", "miyabi-g"),
@@ -158,7 +185,12 @@ def daemon_info(settings: Settings, notifier: str, notification_id: str | None =
     two intervals plus 60 s and no exit was reported since. A hint appears only when open notifications wait
     for a daemon that is not running; idle_exited with nothing open is the normal resting state.
     """
-    beat = read_json(_beat_path(settings, notifier)) or {}
+    if settings.project_service:
+        store = Store(settings)
+        beat = store.database.get("notifiers", notifier) if store.database else None
+    else:
+        beat = read_json(_beat_path(settings, notifier))
+    beat = beat or {}
     configured = poll_seconds(settings)
     state = daemon_state(beat, configured)
     info = {"notifier": notifier, "state": state, "daemon_running": state == "running",
@@ -183,7 +215,7 @@ def daemon_info(settings: Settings, notifier: str, notification_id: str | None =
 
 
 def _open_count(store: Store, notifier: str) -> int:
-    return sum(1 for n in _all(store.state) if n.get("notifier") == notifier and n["status"] in OPEN)
+    return sum(1 for n in _all(store) if n.get("notifier") == notifier and n["status"] in OPEN)
 
 
 # What an agent with nothing else to do should do once the receiver runs: stop, rather than wait in a loop.
@@ -227,12 +259,19 @@ def normalize_spec(settings: Settings, spec) -> dict:
     labels = spec.get("labels") or {}
     if not isinstance(labels, dict) or not all(isinstance(k, str) and isinstance(v, str) for k, v in labels.items()):
         raise MiyabiError("invalid_arguments", "notify.labels must map names to string values")
+    identity = settings.receiver
+    if identity and spec.get("notifier") not in (None, identity.notifier_id):
+        raise MiyabiError("notifier_mismatch", "the notifier is bound by the project proxy")
+    if identity and spec.get("deliver") is not None and delivery_target(spec["deliver"]) != identity.deliver:
+        raise MiyabiError("receiver_mismatch", "the delivery target is bound by the project proxy")
     return {"name": spec.get("name") or None, "expected": expected, "when": when,
             "early_failure": bool(spec.get("early_failure", True)),
             "timeout": parse_duration(spec["timeout"]) if spec.get("timeout") else None,
-            "deliver": delivery.validate_shape(spec.get("deliver")), "message": spec.get("message") or "",
-            "notifier": check_notifier(spec.get("notifier") or default_notifier(settings)),
-            "labels": dict(sorted(labels.items()))}
+            "deliver": identity.deliver if identity else delivery.validate_shape(spec.get("deliver")),
+            "message": spec.get("message") or "",
+            "notifier": identity.notifier_id if identity else check_notifier(spec.get("notifier") or default_notifier(settings)),
+            "labels": dict(sorted(labels.items())),
+            **({"receiver_id": identity.receiver_id} if identity else {})}
 
 
 def _new(settings: Settings, store: Store, args: dict, jobs: list[str], seal_now: bool = False) -> dict:
@@ -248,18 +287,21 @@ def _new(settings: Settings, store: Store, args: dict, jobs: list[str], seal_now
     deadline = None
     if args.get("timeout"):
         deadline = (now() + timedelta(seconds=parse_duration(args["timeout"]))).isoformat()
+    identity = settings.receiver
+    bound = normalize_spec(settings, args) if identity else args
     item = {
-        "schema_version": 1, "id": f"N-{datetime.now().strftime('%Y%m%d-%H%M%S')}-{short_id(2)}",
+        "schema_version": 1, "id": f"N-{datetime.now().strftime('%Y%m%d-%H%M%S')}-{short_id(6 if identity else 2)}",
         "name": args.get("name"), "project_dir": str(store.project_dir), "created_at": now_iso(),
         "jobs": jobs, "expected": expected, "sealed": False, "when": when, "queue": queue, "deadline": deadline,
         "early_failure": bool(args.get("early_failure", True)), "early_sent": [], "unknown_sent": [],
-        "deliver": delivery.validate_shape(args.get("deliver")),
-        "notifier": check_notifier(args.get("notifier") or default_notifier(settings)),
+        "deliver": delivery.validate_shape(bound.get("deliver")),
+        "notifier": check_notifier(bound.get("notifier") or default_notifier(settings)),
+        **({"receiver_id": identity.receiver_id} if identity else {}),
         "message": args.get("message") or "", "labels": args.get("labels") or {}, "status": "open",
-        "ack_token": short_id(3), "outbox": [], "fired": None, "history": [{"at": now_iso(), "status": "open"}],
+        "ack_token": short_id(24 if identity else 3), "outbox": [], "fired": None, "history": [{"at": now_iso(), "status": "open"}],
     }
     _seal_if_complete(item, explicit=seal_now or bool(queue))
-    write_json(_path(store.state, item["id"]), item)
+    store.write_object(_path(store.state, item["id"]), item)
     return item
 
 
@@ -279,23 +321,31 @@ def _ledger_ids(store: Store, job_ids: list[str]) -> list[str]:
 
 
 def _note_on_jobs(store: Store, item: dict, job_ids: list[str]) -> None:
+    def link(record: dict) -> None:
+        notifications = record.setdefault("notifications", [])
+        if item["id"] not in notifications:
+            notifications.append(item["id"])
+
     for job_id in job_ids:
-        store.update(job_id, lambda record: record.setdefault("notifications", []).append(item["id"]))
+        store.update(job_id, link)
 
 
 def create(settings: Settings, args: dict) -> dict:
     store = Store(settings)
+    if store.database and settings.receiver is None:
+        raise MiyabiError("project_session_required", "SQLite notifications need a project receiver")
     if not (args.get("job_ids") or args.get("queue") or args.get("name") or args.get("timeout")):
         raise MiyabiError("invalid_arguments", "give job_ids, a queue, a timeout, or a name to fill later")
-    with store.lock("notify-names"):  # the name check and the creation together
-        existing = _named(store.state, args.get("name"), "open")
+    with store.lock("notify-names"), store.transaction():  # the name check and the creation together
+        existing = _named(store, args.get("name"), "open")
         if existing:
             raise MiyabiError("exists", f"notification {args['name']} is already open ({existing['id']}); use "
                               "notify_update to add jobs")
         jobs = _ledger_ids(store, list(args.get("job_ids") or []))
         # An explicit job list is complete unless `expected` says more jobs will join.
         item = _new(settings, store, args, jobs, seal_now=bool(jobs) and args.get("expected") is None)
-    _note_on_jobs(store, item, jobs)
+        _note_on_jobs(store, item, jobs)
+        item = evaluate_ready(store, item)
     return ok(notification=_view(item), next=_next_step(item, created=True),
               daemon=daemon_info(settings, item["notifier"], item["id"],
                                  open_count=_open_count(store, item["notifier"])))
@@ -305,8 +355,8 @@ def join(settings: Settings, store: Store, spec: dict, job_id: str) -> dict:
     """Add a just-submitted job to the named notification, creating it on first use (job_submit notify=)."""
     if not isinstance(spec, dict):
         raise MiyabiError("invalid_arguments", "notify must be an object")
-    with store.lock("notify-names"):
-        item = _named(store.state, spec.get("name"), "open")
+    with store.lock("notify-names"), store.transaction():
+        item = _named(store, spec.get("name"), "open")
         created = item is None
         if created:
             # Without a name no other job can join: a notification for this job alone, sealed at once.
@@ -327,7 +377,8 @@ def join(settings: Settings, store: Store, spec: dict, job_id: str) -> dict:
                 _seal_if_complete(current)
 
             item = _update(store, item["id"], add)
-    _note_on_jobs(store, item, [job_id])
+        _note_on_jobs(store, item, [job_id])
+        item = evaluate_ready(store, item)
     return {"notification": _view(item), "created": created, "next": _next_step(item, created),
             "daemon": daemon_info(settings, item["notifier"], item["id"],
                                   open_count=_open_count(store, item["notifier"]))}
@@ -351,9 +402,15 @@ def update(settings: Settings, args: dict) -> dict:
     item = _load(store, args.get("id") or args.get("name") or "")
     added = _ledger_ids(store, list(args.get("add_job_ids") or []))
     deliver = delivery.validate_shape(args["deliver"]) if args.get("deliver") is not None else None
+    if settings.receiver and deliver is not None:
+        deliver = delivery_target(deliver)
+        if deliver != settings.receiver.deliver:
+            raise MiyabiError("receiver_mismatch", "the delivery target is bound by the project proxy")
     others = bool(added or args.get("seal") or args.get("message") is not None)
 
     def change(current: dict) -> None:
+        if not _visible(store, current):
+            raise MiyabiError("receiver_mismatch", "notification belongs to a different receiver")
         if deliver is not None and not others and current["status"] in {"fired", "failed"}:
             _retarget(current, deliver)  # fired: its message is due; failed: its message is given another go
             return
@@ -369,8 +426,10 @@ def update(settings: Settings, args: dict) -> dict:
         if deliver is not None:
             _retarget(current, deliver)
 
-    item = _update(store, item["id"], change)
-    _note_on_jobs(store, item, added)
+    with store.transaction():
+        item = _update(store, item["id"], change)
+        _note_on_jobs(store, item, added)
+        item = evaluate_ready(store, item)
     return ok(notification=_view(item), daemon=daemon_info(settings, item["notifier"], item["id"],
                                                            open_count=_open_count(store, item["notifier"])))
 
@@ -404,7 +463,7 @@ def _failure(item: dict) -> str | None:
 
 def list_(settings: Settings, args: dict) -> dict:
     store = Store(settings)
-    everything = _all(store.state)
+    everything = [item for item in _all(store) if _visible(store, item)]
     wanted = set(args.get("status") or [])
     items = [n for n in everything if not wanted or n["status"] in wanted]
     open_by_notifier = Counter(n["notifier"] for n in everything if n["status"] in OPEN)
@@ -434,6 +493,8 @@ def cancel(settings: Settings, args: dict) -> dict:
     item = _load(store, args.get("id") or "")
 
     def change(current: dict) -> None:
+        if not _visible(store, current):
+            raise MiyabiError("receiver_mismatch", "notification belongs to a different receiver")
         if current["status"] in OPEN:
             _transition(current, "cancelled", cancellation_reason=args.get("reason"))
         elif current["status"] == "delivered":
@@ -450,15 +511,27 @@ def ack(settings: Settings, args: dict) -> dict:
     item = _load(store, args.get("id") or "")
 
     def change(current: dict) -> None:
-        if args.get("ack_token") != current["ack_token"]:
-            raise MiyabiError("invalid_arguments", "ack_token does not match the one in the notification")
-        if current["status"] not in {"fired", "delivered", "acknowledged", "dismissed"}:
+        if not _visible(store, current):
+            raise MiyabiError("receiver_mismatch", "notification belongs to a different receiver")
+        if current.get("receiver_id"):
+            final = next((message for message in current["outbox"] if message["kind"] == "final"), None)
+            if not final or args.get("msg_id") != final["msg_id"]:
+                raise MiyabiError("invalid_arguments", "msg_id must identify this notification's final message")
+            if current["status"] not in {"fired", "delivered", "failed", "acknowledged"}:
+                raise MiyabiError("invalid_state", f"notification is {current['status']}")
+        elif store.database:
+            raise MiyabiError("receiver_required", "claim the imported notification before acknowledging it")
+        elif current["status"] not in {"fired", "delivered", "acknowledged", "dismissed"}:
             raise MiyabiError("invalid_state", f"notification is {current['status']}; nothing was sent yet")
+        token = args.get("ack_token")
+        if not isinstance(token, str) or token != current["ack_token"]:
+            raise MiyabiError("invalid_arguments", "ack_token does not match the one in the notification")
         if current["status"] != "acknowledged":
             _transition(current, "acknowledged", acknowledged_at=now_iso())
 
     item = _update(store, item["id"], change)
-    return ok(id=item["id"], status=item["status"], acknowledged_at=item["acknowledged_at"])
+    return ok(id=item["id"], status=item["status"], acknowledged_at=item["acknowledged_at"],
+              **({"msg_id": args["msg_id"]} if item.get("receiver_id") else {}))
 
 
 # -- evaluation ---------------------------------------------------------------------------------------------------
@@ -490,7 +563,8 @@ def _line(item: dict) -> str:
             f"walltime {used}/{requested}  {amount}  log {item.get('output')}")
 
 
-def render(item: dict, reason: str, summary: list[dict], kind: str, export: str | None = None) -> str:
+def render(item: dict, reason: str, summary: list[dict], kind: str, export: str | None = None,
+           msg_id: str | None = None) -> str:
     """The message text. Only the final message carries the ack token: acknowledging an early-failure or
     state-unknown message would close the group before its final message is delivered."""
     label = f"{item['id']} ({item['name']})" if item.get("name") else item["id"]
@@ -511,7 +585,8 @@ def render(item: dict, reason: str, summary: list[dict], kind: str, export: str 
     else:
         if item.get("message"):
             lines.append(f"Your note: {item['message']}")
-        lines.append(f'Acknowledge: notify_ack(id="{item["id"]}", ack_token="{item["ack_token"]}")')
+        msg = f', msg_id="{msg_id}"' if msg_id else ""
+        lines.append(f'Acknowledge: notify_ack(id="{item["id"]}"{msg}, ack_token="{item["ack_token"]}")')
     if export and kind == "final":
         lines.append(f"Ledger export (smooth-research JSONL): {export}")
     return "\n".join(lines)
@@ -549,12 +624,31 @@ def _evaluate(settings: Settings, item: dict, records: dict) -> list[tuple]:
     return messages
 
 
+def evaluate_ready(store: Store, item: dict) -> dict:
+    """Evaluate job-only notification changes inside the same SQLite transaction."""
+    if not store.database or item["status"] != "open" or item.get("queue") or not item.get("receiver_id"):
+        return item
+    records = {job_id: record for job_id in item["jobs"] if (record := store.find(job_id))}
+    for kind, reason, summary in _evaluate(store.settings, item, records):
+        _queue_message(store, item["id"], kind, reason, summary)
+    return store.read_object(_path(store.state, item["id"])) or item
+
+
+def evaluate_job(store: Store, job_id: str) -> None:
+    record = store.find(job_id) or {}
+    for notification_id in record.get("notifications") or []:
+        item = store.read_object(_path(store.state, notification_id))
+        if item:
+            evaluate_ready(store, item)
+
+
 def _projects(settings: Settings) -> list[Path]:
     registry = read_json(settings.user_dir / "projects.json", {}) or {}
     paths = {Path(p) for p in (registry.get("projects") or {})}
     if settings.project_dir:
         paths.add(settings.project_dir)
-    return sorted(p for p in paths if (p / STATE_NAME / "notifications").is_dir())
+    return sorted(p for p in paths if (p / STATE_NAME / "notifications").is_dir()
+                  and not (p / STATE_NAME / DATABASE).exists())
 
 
 def targets(settings: Settings, notifier: str) -> dict:
@@ -566,8 +660,8 @@ def targets(settings: Settings, notifier: str) -> dict:
     found, errors = [], []
     for project in _projects(settings):
         try:
-            items = [n for n in _all(Store(settings.with_project(str(project))).state)
-                     if n.get("notifier") == notifier and n["status"] in OPEN]
+            items = [n for n in _all(Store(settings.with_project(str(project))))
+                     if not n.get("receiver_id") and n.get("notifier") == notifier and n["status"] in OPEN]
         except MiyabiError as exc:
             errors.append({"project": str(project), **exc.to_dict()})
             continue
@@ -598,7 +692,7 @@ def poll(settings: Settings, notifier: str, caller: str | None = None, *, interv
     for project in _projects(settings):
         try:
             store = Store(settings.with_project(str(project)))
-            mine = [n for n in _all(store.state) if n.get("notifier") == notifier]
+            mine = [n for n in _all(store) if not n.get("receiver_id") and n.get("notifier") == notifier]
         except MiyabiError as exc:
             errors.append({"project": str(project), **exc.to_dict()})
             continue
@@ -625,7 +719,7 @@ def poll(settings: Settings, notifier: str, caller: str | None = None, *, interv
         except MiyabiError as exc:
             errors.append({"project": str(project), **exc.to_dict()})
         for item in items:
-            current = read_json(_path(store.state, item["id"])) or item
+            current = store.read_object(_path(store.state, item["id"])) or item
             if current["status"] not in OPEN:
                 continue
             for message in current["outbox"]:
@@ -661,11 +755,12 @@ def _queue_message(store: Store, notification_id: str, kind: str, reason: str, s
         else:
             _transition(item, "fired", fired={"at": now_iso(), "reason": reason, "summary": summary})
         number = len(item["outbox"]) + 1
-        item["outbox"].append({"msg_id": f"{item['id']}:{number}", "kind": kind, "created_at": now_iso(),
-                               "message": render(item, reason, summary, kind,
-                                                 export_command(store.settings, store.project_dir,
-                                                                item.get("notifier"))),
-                               "status": "pending", "attempts": 0})
+        msg_id = f"{item['id']}:{number}"
+        bound = item.get("receiver_id")
+        export = None if bound else export_command(store.settings, store.project_dir, item.get("notifier"))
+        message = render(item, reason, summary, kind, export, msg_id=msg_id if bound else None)
+        item["outbox"].append({"msg_id": msg_id, "kind": kind, "created_at": now_iso(),
+                               "message": message, "status": "pending", "attempts": 0})
 
     _update(store, notification_id, change)
 
@@ -675,6 +770,10 @@ def report(settings: Settings, msg_id: str, outcome: dict) -> dict:
     notification_id = msg_id.rsplit(":", 1)[0]
     store = Store(settings)
     status = outcome.get("status")
+    if not NOTIFICATION_ID.fullmatch(notification_id):
+        raise MiyabiError("invalid_arguments", "invalid message ID")
+    if store.database:
+        raise MiyabiError("attempt_required", "use project notification reporting with an attempt ID")
 
     def change(item: dict) -> None:
         message = next((m for m in item["outbox"] if m["msg_id"] == msg_id), None)
@@ -699,7 +798,7 @@ def report(settings: Settings, msg_id: str, outcome: dict) -> dict:
 def check_spec(store: Store, spec: dict) -> tuple[str, str]:
     """A dry-run check of a normalized notify argument against the group's current state: (status, detail)."""
     if spec.get("name"):
-        current = _named(store.state, spec["name"], "open")
+        current = _named(store, spec["name"], "open")
         if current and current["sealed"]:
             return "fail", f"notification {spec['name']} is sealed; use a new name"
         if current:
@@ -750,8 +849,8 @@ def brief(store: Store, records: list[dict]) -> list[dict]:
     ids = list(dict.fromkeys(n for record in records for n in (record.get("notifications") or [])))
     result = []
     for notification_id in ids:
-        item = read_json(_path(store.state, notification_id))
-        if item:
+        item = store.read_object(_path(store.state, notification_id))
+        if item and _visible(store, item):
             result.append({"id": item["id"], "name": item.get("name"), "status": item["status"],
                            "jobs": item["jobs"], "sealed": item["sealed"], "next": _closing_hint(item)})
     return result

@@ -349,13 +349,13 @@ class JoinRaceTests(NotifyCase):
         first = self.submit(name="a", notify={"name": "g", "notifier": "testbox", "expected": 2})
         settings = self.settings()
         store = notify.Store(settings)
-        looked_up = notify._named(store.state, "g", "open")  # what join saw before another call sealed it
+        looked_up = notify._named(store, "g", "open")  # what join saw before another call sealed it
         self.ok_call("notify_update", {"name": "g", "seal": True})
         second = self.submit(name="b")["job_id"]
         with mock.patch.object(notify, "_named", return_value=looked_up), self.assertRaises(MiyabiError) as caught:
             notify.join(settings, store, {"name": "g", "notifier": "testbox"}, second)
         self.assertEqual(caught.exception.kind, "sealed")
-        self.assertEqual(notify._named(store.state, "g", "open")["jobs"], [first["job_id"]])
+        self.assertEqual(notify._named(store, "g", "open")["jobs"], [first["job_id"]])
 
     def test_joining_again_adds_the_job_once(self):
         job_id = self.submit(name="a", notify={"name": "g", "notifier": "testbox", "expected": 1})["job_id"]

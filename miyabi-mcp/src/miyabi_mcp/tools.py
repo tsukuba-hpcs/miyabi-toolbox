@@ -9,6 +9,7 @@ from typing import Any, Callable
 from . import interactive, jobs, notify, submit as submissions
 from .config import Settings
 from .ledger import register_project
+from .project import check_project
 from .util import MiyabiError, failure
 
 STR = {"type": "string"}
@@ -198,7 +199,7 @@ TOOLS = [
     Tool("notify_ack", "Acknowledge a notification",
          "Acknowledge a delivered notification with the ack_token from its final message (early-failure and "
          "state-unknown messages carry none: the group is still waiting).",
-         schema({"id": STR, "ack_token": STR}, ("id", "ack_token")), notify.ack, read_only=False, idempotent=True),
+         schema({"id": STR, "msg_id": STR, "ack_token": STR}, ("id", "ack_token")), notify.ack, read_only=False, idempotent=True),
     Tool("ledger_query", "Query the job ledger",
          "This project's ledger: records, a summary (counts; requested and used node·h or MIG instance·h of accepted "
          "jobs; rejected and uncertain submissions; TOKEN; the policy budget as used + reserved), raw events, or "
@@ -228,6 +229,9 @@ def run(name: str, settings: Settings, arguments: dict[str, Any], **hooks: Any) 
     args = dict(arguments or {})
     try:
         local = settings.with_project(args.pop("project", None))
+        if settings.project_service:
+            check_project(settings.project_dir, local.project_dir)
+            local = settings
         if not tool.read_only and local.project_dir is not None and local.project_dir.is_dir():
             register_project(local)
         if name == "job_wait":

@@ -13,16 +13,18 @@ import re
 import shlex
 import subprocess
 import time
+from dataclasses import asdict, replace
 from datetime import datetime
 from pathlib import Path
 from typing import Any
 
 from . import observe, parse, policy as policies, states
 from .config import Settings
-from .ledger import Store, index_append, job_num, new_submit_id, register_project, submit_lock
+from .ledger import Store, job_num, new_submit_id, register_project, submit_lock
 from .pbs import Pbs
-from .util import (MiyabiError, digest_bytes, digest_json, hms_to_seconds, now_iso, ok, pbs_time, read_json,
-                   seconds_to_hms, within, write_json)
+from .project import Receiver
+from .util import (MiyabiError, digest_bytes, digest_json, hms_to_seconds, now_iso, ok, pbs_time,
+                   seconds_to_hms, within)
 
 # No spaces inside: `python x.py <config.yaml >train.log` and `cat <<EOF >notes.txt` are redirections.
 PLACEHOLDER = re.compile(r"<[A-Za-z][A-Za-z0-9_:./-]*>")
@@ -403,7 +405,10 @@ def build_plan(settings: Settings, store: Store, args: dict, policy: dict) -> tu
     _overridden(plan, found, checks)
     if route and route.get("mig"):
         plan["mig_slice"] = MIG_SLICE_NOTE
-    plan["plan_digest"] = digest_json({key: plan[key] for key in STABLE})
+    stable = {key: plan[key] for key in STABLE}
+    if settings.receiver:
+        stable.update(receiver=asdict(settings.receiver), request_key=args.get("request_key"))
+    plan["plan_digest"] = digest_json(stable)
     return plan, checks, extra
 
 
@@ -504,8 +509,6 @@ def bind_submission(settings: Settings, store: Store, record: dict, job_id: str,
     job link exists, another process may record events, and an older copy would set `seq` back (repeated
     event IDs). Binding an already bound submission again changes nothing.
     """
-    store.bind(record["submit_id"], job_id)
-
     def change(current: dict) -> None:
         if not current.get("job_id"):
             current.update(job_id=job_id, job_num=job_num(job_id), status="submitted")
@@ -513,22 +516,28 @@ def bind_submission(settings: Settings, store: Store, record: dict, job_id: str,
             if reconciled:
                 current["submit"]["reconciled"] = True
 
-    record = store.update(job_id, change)
-    submit = record["submit"]
-    if submit.get("indexed") is False:  # (absent on records bound before the flag existed: indexed then)
-        # User-level budget windows read only the index: a job missing there would never be counted.
-        observe.mark_accepted(settings, submit["accepted_ts"])
-        index_append(settings, {"type": "submitted", "job_id": job_id, "project_dir": str(store.project_dir),
-                                "submit_id": record["submit_id"], "name": record["name"], "queue": submit["queue"],
-                                "units": submit["units"], "unit": submit["unit"], "walltime_s": submit["walltime_s"],
-                                "requested": submit["requested_unit_hours"], "submitted_at": submit["submitted_at"],
-                                "labels": record.get("labels") or {}})
-        record = store.update(job_id, lambda current: current["submit"].update(indexed=True))
-    if record.get("request_key"):  # last: until it names the job, a retry with the key completes this bind
-        write_json(store.request_path(record["request_key"]),
-                   {"request_key": record["request_key"], "submit_id": record["submit_id"], "job_id": job_id,
-                    "status": "submitted", "updated_at": now_iso()})
+    with store.transaction():
+        store.bind(record["submit_id"], job_id)
+        record = store.update(job_id, change)
+        submit = record["submit"]
+        if submit.get("indexed") is False:
+            observe.mark_accepted(settings, submit["accepted_ts"])
+            store.stage_index(submission_index(record), f"submitted:{record['submit_id']}")
+            record = store.update(job_id, lambda current: current["submit"].update(indexed=True))
+        if record.get("request_key"):
+            store.write_object(store.request_path(record["request_key"]),
+                               {"request_key": record["request_key"], "submit_id": record["submit_id"],
+                                "job_id": job_id, "status": "submitted", "updated_at": now_iso()})
+    store.flush_index()
     return record
+
+
+def submission_index(record: dict) -> dict:
+    submit = record["submit"]
+    return {"type": "submitted", "job_id": record["job_id"], "submit_id": record["submit_id"],
+            "name": record["name"], "queue": submit["queue"], "units": submit["units"],
+            "unit": submit["unit"], "walltime_s": submit["walltime_s"], "requested": submit["requested_unit_hours"],
+            "submitted_at": submit["submitted_at"], "labels": record.get("labels") or {}}
 
 
 def first_events(settings: Settings, store: Store, job_id: str) -> list[dict]:
@@ -569,16 +578,24 @@ def _earlier(settings: Settings, store: Store, key: str, args: dict) -> dict | N
     An earlier qsub with an unknown result is looked for first; without its job, only resubmit=true
     lets the caller submit again.
     """
-    request = read_json(store.request_path(key))
+    request = store.read_object(store.request_path(key))
     if not request:
         return None
+    previous = store.read_submission(request["submit_id"])
+    if previous and previous.get("receiver_id"):
+        identity = settings.receiver
+        if (identity is None or previous["receiver_id"] != identity.receiver_id
+                or previous["notifier_id"] != identity.notifier_id):
+            raise MiyabiError("receiver_mismatch", "request_key belongs to another receiver")
     if request.get("job_id"):
         record = store.find(request["job_id"]) or {}
+        events = first_events(settings, store, request["job_id"]) if store.database and not record.get("seq") else []
+        if events:
+            record = store.find(request["job_id"]) or record
         return ok(idempotent=True, job_id=request["job_id"], submit_id=request["submit_id"],
                   record=store.locator(request["job_id"]), state=record.get("state"),
-                  **_rejoin(settings, store, record))
+                  **({"events": events} if events else {}), **_rejoin(settings, store, record))
     if request.get("status") in {"submitting", "uncertain"}:
-        previous = store.read_submission(request["submit_id"])
         # Already bound when the call stopped before the key named the job: the bind is completed then.
         known = (previous or {}).get("job_id")
         found = (known or reconcile(settings, previous)) if previous else None
@@ -601,6 +618,11 @@ def _join(settings: Settings, store: Store, spec: dict | None, job_id: str) -> d
         return {}
     from .notify import join
 
+    if spec.get("receiver_id") and (settings.receiver is None or spec["receiver_id"] != settings.receiver.receiver_id
+                                    or spec["notifier"] != settings.receiver.notifier_id):
+        identity = Receiver(spec["receiver_id"], spec["notifier"], spec["deliver"])
+        settings = replace(settings, receiver=identity, project_service=True)
+        store = Store(settings)
     try:
         return {"notify": join(settings, store, spec, job_id)}
     except MiyabiError as exc:
@@ -622,7 +644,7 @@ def _rejoin(settings: Settings, store: Store, record: dict) -> dict:
 def _key_check(store: Store, key: str) -> tuple[str, str]:
     """The dry run's view of the idempotency key. A used key only warns: retrying with it is the safe way to
     find out what an interrupted commit did, and a failed check would invite a new key (a second job)."""
-    request = read_json(store.request_path(key)) or {}
+    request = store.read_object(store.request_path(key)) or {}
     if request.get("job_id"):
         return "warn", (f"request_key was already used for job {request['job_id']}: a commit with it returns that "
                         "job and submits nothing. Only for a second, separate job use a new request_key")
@@ -637,6 +659,12 @@ def _key_check(store: Store, key: str) -> tuple[str, str]:
 def _prune_plans(store: Store) -> None:
     """Delete plan files well past PLAN_TTL_S: commits refuse them anyway (plan_expired)."""
     cutoff = time.time() - 2 * PLAN_TTL_S
+    if store.database:
+        with store.transaction():
+            expired = [key for key, item in store.database.list("plans")
+                       if not within(item.get("created_at"), 2 * PLAN_TTL_S)]
+            store.database.delete("plans", expired)
+        return
     for path in (store.state / "plans").glob("*.json"):
         try:
             if path.stat().st_mtime < cutoff:
@@ -652,6 +680,8 @@ def submit(settings: Settings, args: dict, *, interactive_qsub=None) -> dict:
     register_project(settings)
     dry_run = args.get("dry_run", True)
     key = args.get("request_key")
+    if settings.receiver and (not isinstance(key, str) or not key.strip()):
+        raise MiyabiError("request_key_required", "project submissions require a stable request_key")
     if key and not dry_run:
         # A retry of a call that already submitted gets that job back, even after its plan expired.
         with submit_lock(settings):
@@ -661,7 +691,7 @@ def submit(settings: Settings, args: dict, *, interactive_qsub=None) -> dict:
     policy = policies.load(settings)
     plan, checks, extra = build_plan(settings, store, args, policy)
     if dry_run:
-        used = bool(key) and bool((read_json(store.request_path(key)) or {}).get("job_id"))
+        used = bool(key) and bool((store.read_object(store.request_path(key)) or {}).get("job_id"))
         if key:
             checks.add("request_key", *_key_check(store, key))
         for check in checks if used else []:
@@ -672,8 +702,10 @@ def submit(settings: Settings, args: dict, *, interactive_qsub=None) -> dict:
         valid = not checks.failed
         if valid:
             _prune_plans(store)
-            write_json(store.plan_path(plan["plan_digest"]), {"created_at": now_iso(), "plan": plan,
-                                                             "arguments": args if plan["interactive"] else None})
+            store.write_object(store.plan_path(plan["plan_digest"]), {
+                "created_at": now_iso(), "plan": plan, "arguments": args if plan["interactive"] else None,
+                **({"receiver": asdict(settings.receiver)} if settings.receiver else {}),
+            })
         preview = build_argv(plan, plan["output"] or f"{store.state}/logs/{plan['name']}-<stamp>-<id>.log",
                              {**plan["env"], "MIYABI_SUBMIT_ID": "<id>"}, Path("<snapshot>"))
         return ok(dry_run=True, valid=valid, plan=plan, plan_digest=plan["plan_digest"] if valid else None,
@@ -690,9 +722,12 @@ def submit(settings: Settings, args: dict, *, interactive_qsub=None) -> dict:
         if given != plan["plan_digest"]:
             raise MiyabiError("plan_mismatch", "the arguments differ from the planned ones", expected=given,
                               actual=plan["plan_digest"])
-        saved = read_json(store.plan_path(given))
+        saved = store.read_object(store.plan_path(given))
         if not saved or not within(saved.get("created_at"), PLAN_TTL_S):
             raise MiyabiError("plan_expired", "the plan is older than 10 minutes or unknown; run the dry run again")
+        identity = saved.get("receiver")
+        if identity and (settings.receiver is None or identity != asdict(settings.receiver)):
+            raise MiyabiError("receiver_mismatch", "the plan belongs to another receiver")
     pbs = Pbs(settings)
     with submit_lock(settings):
         if key:  # again under the lock: a concurrent call with the same key may have submitted meanwhile
@@ -716,6 +751,8 @@ def submit(settings: Settings, args: dict, *, interactive_qsub=None) -> dict:
             "status": "submitting", "project_dir": plan["project_dir"], "system": plan["system"],
             "name": plan["name"], "labels": plan["labels"], "client_ref": plan.get("client_ref"),
             "request_key": key, "seq": 0, "state": None, "usage": None, "cancel_requested": False, "notes": [],
+            **({"receiver_id": settings.receiver.receiver_id, "notifier_id": settings.receiver.notifier_id}
+               if settings.receiver else {}),
             "verdict": {"status": "unreviewed"}, "notifications": [],
             "submit": {**{k: plan[k] for k in ("queue", "route", "group", "select", "units", "unit", "walltime",
                                                  "walltime_s", "requested_unit_hours", "workdir", "join", "depend",
@@ -724,16 +761,16 @@ def submit(settings: Settings, args: dict, *, interactive_qsub=None) -> dict:
                        "submitted_at": now_iso(), "host": os.uname().nodename.split(".")[0], "output": output,
                        "env_names": sorted(env), "actor": args.get("_actor")},
         }
-        store.new_submission(record)
         script = directory / "script.sh"
-        if not plan["interactive"]:
-            script.write_text(extra["script_text"], encoding="utf-8")
         argv = build_argv(plan, output, env, script)
         record["submit"]["argv"] = ["qsub", *argv]
-        store.write(record)
-        if key:
-            write_json(store.request_path(key), {"request_key": key, "submit_id": submit_id, "status": "submitting",
-                                                 "updated_at": now_iso()})
+        with store.transaction():
+            store.new_submission(record)
+            if not plan["interactive"]:
+                script.write_text(extra["script_text"], encoding="utf-8")
+            if key:
+                store.write_object(store.request_path(key), {"request_key": key, "submit_id": submit_id,
+                                                            "status": "submitting", "updated_at": now_iso()})
         reconciled = False
         try:
             result = (interactive_qsub(argv, cwd=Path(plan["workdir"]), output=Path(output))
@@ -743,10 +780,11 @@ def submit(settings: Settings, args: dict, *, interactive_qsub=None) -> dict:
         if result is not None:
             if result.returncode != 0:
                 record.update(status="submit_failed", error=result.stderr.strip()[-2000:])
-                store.write(record)
-                if key:
-                    write_json(store.request_path(key), {"request_key": key, "submit_id": submit_id,
-                                                         "status": "failed", "updated_at": now_iso()})
+                with store.transaction():
+                    store.write(record)
+                    if key:
+                        store.write_object(store.request_path(key), {"request_key": key, "submit_id": submit_id,
+                                                                    "status": "failed", "updated_at": now_iso()})
                 raise MiyabiError("qsub_failed", "qsub rejected the job", returncode=result.returncode,
                                   stdout=result.stdout[-2000:], stderr=result.stderr[-2000:], submit_id=submit_id)
             job_id = parse_job_id(result.stdout)
@@ -775,11 +813,12 @@ def submit(settings: Settings, args: dict, *, interactive_qsub=None) -> dict:
 def _uncertain(settings: Settings, store: Store, record: dict, reason: str) -> str:
     """After a qsub whose result is unknown: the job found by its submit ID (now bound), or submit_uncertain."""
     record.update(status="submit_uncertain", error=reason)
-    store.write(record)
-    if record.get("request_key"):
-        write_json(store.request_path(record["request_key"]),
-                   {"request_key": record["request_key"], "submit_id": record["submit_id"], "status": "uncertain",
-                    "updated_at": now_iso()})
+    with store.transaction():
+        store.write(record)
+        if record.get("request_key"):
+            store.write_object(store.request_path(record["request_key"]),
+                               {"request_key": record["request_key"], "submit_id": record["submit_id"],
+                                "status": "uncertain", "updated_at": now_iso()})
     found = reconcile(settings, record)
     if found:
         bind_submission(settings, store, record, found, reconciled=True)

@@ -686,7 +686,7 @@ class RequestKeyTests(FakePbsCase):
         policy.write_text(json.dumps({"user": {"budget_windows": [{"window": "24h", "max_jobs": 1}]}}))
         args = self.args(request_key="key-ix")
         plan = self.ok_call("job_submit", args)
-        with mock.patch("miyabi_mcp.submit.index_append", side_effect=OSError("disk full")):
+        with mock.patch("miyabi_mcp.ledger.index_append", side_effect=OSError("disk full")):
             broken = self.call("job_submit", {**args, "dry_run": False, "plan_digest": plan["plan_digest"]})
         self.assertFalse(broken["ok"])
         self.assertEqual(len(self.read_state()["jobs"]), 1)  # PBS took the job; the user index missed it

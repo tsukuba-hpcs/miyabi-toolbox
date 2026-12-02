@@ -7,6 +7,7 @@ never blocks the others. Results carry structuredContent and the same JSON as co
 from __future__ import annotations
 
 import threading
+from dataclasses import replace
 
 import anyio
 import mcp.types as types
@@ -15,7 +16,9 @@ from mcp.server.stdio import stdio_server
 
 from . import tools, version
 from .config import Settings
-from .util import compact
+from .project import receiver
+from .storage import migrate
+from .util import Lock, MiyabiError, check_notifier, compact, failure
 
 # At most 2000 characters: pi-env-mcp, which can host this server on the login node, shows no more of a hosted server's
 # instructions (DESIGN.md 5.4). Details live in the tool descriptions and in each result's `next`.
@@ -74,8 +77,23 @@ def build(settings: Settings) -> Server:
         if name == "job_submit" and actor["client"] is not None:
             arguments = {**(arguments or {}), "_actor": {"client": f"{actor['client'].name} {actor['client'].version}"}}
         try:
-            result = await anyio.to_thread.run_sync(lambda: tools.run(name, settings, arguments, **hooks),
-                                                    abandon_on_cancel=True)
+            local = settings
+            if settings.project_service:
+                meta = context.meta.model_extra if context.meta else None
+                metadata = (meta or {}).get("miyabi/session")
+                if (name == "pbs_context" and isinstance(metadata, dict) and type(metadata.get("version")) is int
+                        and metadata["version"] == 1 and metadata.get("role") == "notifier"):
+                    check_notifier(metadata.get("notifier_id"))
+                else:
+                    identity = receiver(metadata)
+                    local = replace(settings, receiver=identity)
+                    if name == "job_submit":
+                        arguments = {**(arguments or {}), "_actor": {"receiver_id": identity.receiver_id,
+                                                                      "notifier_id": identity.notifier_id}}
+            result = await anyio.to_thread.run_sync(lambda: tools.run(name, local, arguments, **hooks),
+                                                    abandon_on_cancel=not settings.project_service or name == "job_wait")
+        except MiyabiError as exc:
+            result = failure(exc)
         except anyio.get_cancelled_exc_class():
             stop.set()
             raise
@@ -95,5 +113,11 @@ async def _main(settings: Settings) -> None:
 
 
 def serve(settings: Settings) -> int:
-    anyio.run(_main, settings)
+    if settings.project_service:
+        state = settings.require_project()
+        with Lock(state / "locks" / "project-service", timeout=0):
+            migrate(state, empty_only=True)
+            anyio.run(_main, settings)
+    else:
+        anyio.run(_main, settings)
     return 0

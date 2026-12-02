@@ -10,9 +10,9 @@ from pathlib import Path
 
 from . import config, context, export, notify, observe, parse, policy as policies, states, version
 from .config import Settings
-from .ledger import Store, host, index_append, index_owner, index_owners, job_num, submit_lock
+from .ledger import Store, host, index_owner, index_owners, job_num, submit_lock
 from .pbs import Completed, Pbs
-from .util import MiyabiError, digest_json, hms_to_seconds, now_iso, ok, pbs_time, read_json, tail_text
+from .util import MiyabiError, digest_json, hms_to_seconds, now_iso, ok, pbs_time, tail_text
 
 MAX_IDS = 40
 MAX_TAIL = 200
@@ -56,6 +56,10 @@ def pbs_context(settings: Settings, args: dict) -> dict:
         result["policy"] = policies.load(settings)
     except MiyabiError as exc:
         result["policy_error"] = exc.to_dict()
+    if settings.project_service:
+        from .notify import poll_seconds
+
+        result["project_service"] = {"protocol": 1, "poll_seconds": poll_seconds(settings)}
     return result
 
 
@@ -148,7 +152,7 @@ def job_list(settings: Settings, args: dict) -> dict:
     if labels:
         jobs = [job for job in jobs if job["ledger"] and all((job["ledger"]["labels"] or {}).get(k) == v
                                                                for k, v in labels.items())]
-    if args.get("project_only"):
+    if settings.project_service or args.get("project_only"):
         jobs = [job for job in jobs if job["ledger"]]
     result = ok(observed_at=snap["observed_at"], cache_age_s=snap.get("cache_age_s"),
                 scheduled_stop=snap.get("scheduled_stop"), count=len(jobs))
@@ -159,10 +163,10 @@ def job_list(settings: Settings, args: dict) -> dict:
     return result
 
 
-def _owner_record(project_dir: str | None, job_id: str) -> dict | None:
+def _owner_record(settings: Settings, project_dir: str | None, job_id: str) -> dict | None:
     if not project_dir:
         return None
-    return read_json(Path(project_dir) / config.STATE_NAME / "jobs" / job_num(job_id) / "record.json")
+    return Store(settings.with_project(project_dir)).find(job_id) if Path(project_dir).is_dir() else None
 
 
 def job_get(settings: Settings, args: dict) -> dict:
@@ -172,6 +176,8 @@ def job_get(settings: Settings, args: dict) -> dict:
     tail = min(int(args.get("tail_lines") or 0), MAX_TAIL)
     store = _store(settings)
     records = [r for r in (store.find(i) for i in ids) if r] if store else []
+    if settings.project_service and any(not store.find(job_id) for job_id in ids):
+        raise MiyabiError("not_in_ledger", "project job_get requires job IDs in this project's ledger")
     snap = observe.snapshot(settings, max_age=settings.config["interactive_max_age_s"],
                             newer_than=observe.accepted_after(records))
     if store is not None:
@@ -192,7 +198,7 @@ def job_get(settings: Settings, args: dict) -> dict:
         owner = (str(settings.project_dir) if record else variables.get("MIYABI_PROJECT_DIR")
                  or index_owner(settings, job_id))
         if record is None and owner:
-            record = _owner_record(owner, job_id)
+            record = _owner_record(settings, owner, job_id)
         names = set((record or {}).get("submit", {}).get("env_names", []))
         entry = {"job_id": key or job_id, "active": job_num(job_id) in active, "found": fields is not None,
                  "project": owner, "ledger": _ledger_view(record),
@@ -231,7 +237,8 @@ def job_cancel(settings: Settings, args: dict) -> dict:
     snap = observe.snapshot(settings, max_age=settings.config["interactive_max_age_s"],
                             newer_than=observe.accepted_after([r for r in (store.find(i) for i in ids) if r]))
     active = {job_num(row["job_id"]): row for row in snap["jobs"]}
-    external_ok = bool(args.get("allow_external")) and policy.get("cancel_scope") == "any"
+    external_ok = (not settings.project_service and bool(args.get("allow_external"))
+                   and policy.get("cancel_scope") == "any")
     targets = []
     for job_id in ids:
         record = store.find(job_id)
@@ -327,14 +334,17 @@ def _adopt(settings: Settings, store: Store, job_id: str, args: dict) -> dict:
             # This project's own submission whose qsub result was unknown: bind it rather than adopt a copy.
             from . import submit
 
-            submit.bind_submission(settings, store, pending, key, reconciled=True)
+            bound = submit.bind_submission(settings, store, pending, key, reconciled=True)
             submit.first_events(settings, store, key)
+            submit._rejoin(settings, store, bound)
             return store.find(key)
         record = _adopted_record(store, key, fields, args)
-        store.new_submission(record)
-        store.bind(record["submit_id"], key)
-        index_append(settings, {"type": "adopted", "job_id": key, "project_dir": str(store.project_dir),
-                                "submit_id": record["submit_id"], "name": record["name"]})
+        with store.transaction():
+            store.new_submission(record)
+            store.bind(record["submit_id"], key)
+            store.stage_index({"type": "adopted", "job_id": key, "submit_id": record["submit_id"],
+                               "name": record["name"]}, f"adopted:{record['submit_id']}")
+        store.flush_index()
     observation = states.from_detail(fields, history=history, cancel_requested=False,
                                      mig_hardware=settings.config.get("mig_hardware"))
     store.apply(key, observation, "qstat -H -f" if history else "qstat -f", observed_ts=queried)

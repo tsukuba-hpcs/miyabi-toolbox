@@ -18,7 +18,7 @@ from typing import Any, Iterator
 
 SCHEMA_VERSION = 1
 HMS = re.compile(r"(\d+):([0-5]\d):([0-5]\d)")
-NOTIFIER = re.compile(r"[A-Za-z0-9][A-Za-z0-9_.-]{0,63}")  # host-like: it becomes file names and command words
+NOTIFIER = re.compile(r"[A-Za-z0-9][A-Za-z0-9_.-]{0,127}")  # host-like: it becomes file names and command words
 DIAGNOSTIC_LIMIT = 4096
 
 
@@ -39,7 +39,7 @@ def check_notifier(name: Any) -> str:
     """A notifier (daemon) name: it names files on both machines and appears in returned shell commands."""
     if not isinstance(name, str) or not NOTIFIER.fullmatch(name):
         raise MiyabiError("invalid_arguments", f"notifier {name!r} must be a host-like name: letters, digits, _ . - "
-                          "(at most 64, starting with a letter or digit)")
+                          "(at most 128, starting with a letter or digit)")
     return name
 
 

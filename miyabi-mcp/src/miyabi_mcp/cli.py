@@ -11,12 +11,14 @@ from __future__ import annotations
 
 import argparse
 import json
+import os
 import sys
 from dataclasses import replace
 from pathlib import Path
 
 from . import __version__, config, tools
-from .util import MiyabiError, canonical, compact, failure, ok
+from .project import transport_prefix
+from .util import Lock, MiyabiError, canonical, compact, failure, ok
 
 
 def _emit(result: dict, pretty: bool) -> int:
@@ -41,9 +43,12 @@ def _daemon_options(parser: argparse.ArgumentParser) -> None:
     parser.add_argument("--notifier", help="daemon name (default: this machine's short hostname)")
     parser.add_argument("--remote", help="ssh alias of the Miyabi login node; omit when running on it")
     parser.add_argument("--remote-launcher", help="bin/miyabi-mcp on the login node")
+    parser.add_argument("--project-exec-json", help="workstation project-exec command prefix as a JSON array")
+    parser.add_argument("--remote-project-dir", help="canonical project directory for project mode")
+    parser.add_argument("--receiver-id", help="registered receiver for a project listener")
     parser.add_argument("--poll-seconds", type=int, default=config.NOTIFY_POLL_SECONDS,
                         help="poll interval; the server's commands pass its notify_poll_seconds")
-    parser.add_argument("--idle-polls", type=int, default=2)
+    parser.add_argument("--idle-polls", type=int, default=2, help="idle polls before exit (0 keeps the daemon running)")
     parser.add_argument("--fail-notify-after", type=int, default=3)
     parser.add_argument("--started-by", default="run", choices=["ensure", "listen", "run"], help=argparse.SUPPRESS)
 
@@ -53,7 +58,8 @@ def _options(args: argparse.Namespace):
 
     return Options(notifier=args.notifier or short_host(), remote=args.remote, remote_launcher=args.remote_launcher,
                    poll_seconds=args.poll_seconds, idle_polls=args.idle_polls, fail_notify_after=args.fail_notify_after,
-                   started_by=args.started_by)
+                   started_by=args.started_by, project_exec=transport_prefix(args.project_exec_json),
+                   remote_project_dir=args.remote_project_dir, receiver_id=args.receiver_id)
 
 
 def build_parser() -> argparse.ArgumentParser:
@@ -73,6 +79,8 @@ def build_parser() -> argparse.ArgumentParser:
         return sub.add_parser(name, parents=[common], **kwargs)  # options before or after the command
 
     serve = add("serve", help="run the MCP server on stdio (on a Miyabi login node)")
+    serve.add_argument("--project-service", action="store_true",
+                       help="bind stdio to one SQLite project and require proxy receiver metadata")
     serve.add_argument("--notifier", help="default daemon name for notifications (the agent's machine)")
     serve.add_argument("--local-launcher", help="bin/miyabi-mcp on the agent's machine, for returned commands")
     serve.add_argument("--remote-alias", help="ssh alias of this login node as seen from the agent's machine")
@@ -95,10 +103,13 @@ def build_parser() -> argparse.ArgumentParser:
     ledger.add_argument("--cursor", help="resume after this cursor (\"\" = from the start); with --jsonl the next "
                         "cursor then goes to stderr")
     ledger.add_argument("--jsonl", action="store_true", help="smooth-research: one canonical observation per line")
+    storage = add("ledger-storage", help="migrate or roll back a quiesced project ledger")
+    storage.add_argument("action", choices=["migrate", "rollback", "status"])
     notify = add("notify", help="notification plumbing: poll and report (login node), listen (agent's machine)")
     notify_sub = notify.add_subparsers(dest="action", required=True)
     poll = notify_sub.add_parser("poll", parents=[common], help="messages due for a notifier (used by notifyd)")
     poll.add_argument("--notifier", required=True)
+    poll.add_argument("--project-only", action="store_true")
     poll.add_argument("--caller")
     poll.add_argument("--interval", type=int, help="the daemon's poll interval, recorded in its heartbeat")
     poll.add_argument("--instance", help="the daemon instance (host:pid:start)")
@@ -106,9 +117,18 @@ def build_parser() -> argparse.ArgumentParser:
     targets = notify_sub.add_parser("targets", parents=[common],
                                     help="open notifications of a notifier and their targets (used by notifyd ensure)")
     targets.add_argument("--notifier", required=True)
+    targets.add_argument("--project-only", action="store_true")
     report = notify_sub.add_parser("report", parents=[common], help="record a delivery attempt (used by notifyd)")
+    report.add_argument("--notifier")
+    report.add_argument("--attempt-id")
     report.add_argument("--msg", required=True)
     report.add_argument("--outcome", required=True, help="JSON outcome, e.g. {\"status\": \"delivered\"}")
+    claim = notify_sub.add_parser("claim", parents=[common], help="operator recovery of an unclaimed notification")
+    claim.add_argument("--id", required=True)
+    claim.add_argument("--notifier", required=True)
+    claim.add_argument("--receiver-id", required=True)
+    claim.add_argument("--deliver", default='{"method":"listener"}')
+    claim.add_argument("--transfer", action="store_true")
     listen = notify_sub.add_parser("listen", parents=[common],
                                    help="wait for one notification on this machine (Claude Code background command)")
     listen.add_argument("--id", required=True)
@@ -168,16 +188,24 @@ def main(argv: list[str] | None = None) -> int:
 
             overrides = {key: value for key, value in (("notifier", args.notifier), ("local_launcher", args.local_launcher),
                                                       ("remote_alias", args.remote_alias)) if value}
-            return serve(replace(settings, config={**settings.config, **overrides}))
-        if args.command == "notify":
-            from . import notify
+            if args.project_service and (not args.project_dir or not Path(args.project_dir).is_absolute()):
+                raise MiyabiError("no_project", "--project-service requires an absolute --project-dir")
+            prefix = transport_prefix(os.environ.get("MIYABI_PROJECT_EXEC_JSON")) if args.project_service else ()
+            return serve(replace(settings, project_service=args.project_service, project_exec=prefix,
+                                 config={**settings.config, **overrides}))
+        if args.command == "ledger-storage":
+            from . import storage
 
-            if args.action == "poll":
-                return _emit(notify.poll(settings, args.notifier, args.caller, interval=args.interval,
-                                         instance=args.instance, exiting=args.exiting), args.pretty)
-            if args.action == "targets":
-                return _emit(notify.targets(settings, args.notifier), args.pretty)
-            return _emit(notify.report(settings, args.msg, json.loads(args.outcome)), args.pretty)
+            state = settings.require_project()
+            if args.action == "status":
+                database = state / storage.DATABASE
+                backend = "sqlite" if database.exists() else "files"
+                return _emit(ok(backend=backend, database=str(database)), args.pretty)
+            with Lock(state / "locks" / "project-service", timeout=0):
+                action = storage.migrate if args.action == "migrate" else storage.rollback
+                return _emit(ok(**action(state)), args.pretty)
+        if args.command == "notify":
+            return _emit(_notification(settings, args), args.pretty)
         if args.command == "init":
             return _emit(_init(settings, args.policy), args.pretty)
         if args.command == "tools":
@@ -224,3 +252,29 @@ def _init(settings: config.Settings, policy_file: str | None) -> dict:
             raise MiyabiError("invalid_policy", "project policy cannot set user-wide caps (`user`)")
         write_json(state / "policy.json", data)
     return ok(project_dir=str(settings.project_dir), state_dir=str(state), policy=policies.load(settings))
+
+
+def _notification(settings: config.Settings, args: argparse.Namespace) -> dict:
+    from . import notify, project_notify
+
+    if args.action == "claim":
+        return project_notify.claim(settings, args.id, args.notifier, args.receiver_id,
+                                    _arguments(args.deliver), transfer=args.transfer)
+    if args.action in {"poll", "targets"} and args.project_only:
+        if not args.project_dir:
+            raise MiyabiError("no_project", "--project-only requires --project-dir")
+        if args.action == "targets":
+            return project_notify.targets(settings, args.notifier)
+        return project_notify.poll(settings, args.notifier, args.caller, interval=args.interval,
+                                   instance=args.instance, exiting=args.exiting)
+    if args.action == "poll":
+        return notify.poll(settings, args.notifier, args.caller, interval=args.interval,
+                           instance=args.instance, exiting=args.exiting)
+    if args.action == "targets":
+        return notify.targets(settings, args.notifier)
+    outcome = _arguments(args.outcome)
+    if args.attempt_id or args.notifier:
+        if not args.project_dir:
+            raise MiyabiError("no_project", "project reports require --project-dir")
+        return project_notify.report(settings, args.notifier, args.msg, args.attempt_id, outcome)
+    return notify.report(settings, args.msg, outcome)

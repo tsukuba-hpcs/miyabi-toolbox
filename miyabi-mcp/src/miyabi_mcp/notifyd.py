@@ -23,7 +23,7 @@ from pathlib import Path
 from . import config, deliver as delivery
 from .config import LAUNCHER
 from .context import identify_host
-from .util import Lock, MiyabiError, check_notifier, compact, now, now_iso, ok, read_json, write_json
+from .util import Lock, MiyabiError, check_notifier, compact, now, now_iso, ok, read_json, write_json, digest_json
 
 DEFAULT_POLL_SECONDS = config.NOTIFY_POLL_SECONDS
 INBOX_KEEP_S = 7 * 86400   # an inbox is removed this long after its notification was acknowledged or closed
@@ -41,14 +41,30 @@ class Options:
     fail_notify_after: int = 3
     started_by: str = "run"              # ensure, listen or run: recorded when the daemon starts
 
+    project_exec: tuple[str, ...] = ()
+    remote_project_dir: str | None = None
+    receiver_id: str | None = None
+
     def __post_init__(self) -> None:
         check_notifier(self.notifier)
+        if self.idle_polls < 0:
+            raise MiyabiError("invalid_arguments", "--idle-polls must be zero or positive")
+        if self.receiver_id:
+            check_notifier(self.receiver_id)
+        if self.project_exec or self.remote_project_dir:
+            if (self.remote or not self.remote_project_dir or not Path(self.remote_project_dir).is_absolute()
+                    or not self.remote_launcher or not Path(self.remote_launcher).is_absolute()):
+                raise MiyabiError("project_transport", "project transport requires an absolute project and launcher")
 
     def argv(self) -> list[str]:
         argv = ["--notifier", self.notifier, "--poll-seconds", str(self.poll_seconds),
                 "--idle-polls", str(self.idle_polls), "--fail-notify-after", str(self.fail_notify_after),
                 "--started-by", self.started_by]
-        if self.remote:
+        if self.remote_project_dir:
+            argv += ["--remote-project-dir", self.remote_project_dir, "--remote-launcher", self.remote_launcher]
+            if self.project_exec:
+                argv += ["--project-exec-json", compact(list(self.project_exec))]
+        elif self.remote:
             argv += ["--remote", self.remote, "--remote-launcher", self.remote_launcher or "miyabi-mcp"]
         return argv
 
@@ -123,8 +139,32 @@ def _remote(opts: Options, args: list[str], timeout: float = 120) -> dict:
     return data
 
 
+def _project_call(opts: Options, args: list[str]) -> dict:
+    argv = [*opts.project_exec, opts.remote_launcher, "--project-dir", opts.remote_project_dir, *args]
+    try:
+        process = subprocess.run(argv, capture_output=True, text=True, timeout=120, check=False,
+                                 stdin=subprocess.DEVNULL)
+        result = json.loads(process.stdout)
+    except (OSError, subprocess.TimeoutExpired, ValueError) as exc:
+        raise MiyabiError("transport", f"project-exec notification call failed: {exc}") from exc
+    if not isinstance(result, dict):
+        raise MiyabiError("transport", "project-exec did not return a notification response")
+    if not result.get("ok"):
+        error = result.get("error") or {}
+        raise MiyabiError(error.get("type", "remote_error"), error.get("message", "project notification call failed"))
+    if process.returncode:
+        raise MiyabiError("transport", f"project-exec exited {process.returncode}")
+    return result
+
+
 def poll(opts: Options, instance: str | None = None, exiting: str | None = None) -> dict:
     """One poll; `exiting` turns it into this daemon's exit report (idle, stopped or error)."""
+    if opts.remote_project_dir:
+        extra = ["--interval", str(opts.poll_seconds)] + (["--instance", instance] if instance else [])
+        if exiting:
+            extra += ["--exiting", exiting]
+        return _project_call(opts, ["notify", "poll", "--project-only", "--notifier", opts.notifier,
+                                    "--caller", short_host(), *extra])
     if opts.remote:
         extra = ["--interval", str(opts.poll_seconds)] + (["--instance", instance] if instance else []) \
             + (["--exiting", exiting] if exiting else [])
@@ -135,8 +175,13 @@ def poll(opts: Options, instance: str | None = None, exiting: str | None = None)
                        exiting=exiting)
 
 
-def report(opts: Options, project_dir: str, msg_id: str, outcome: dict) -> str | None:
+def report(opts: Options, project_dir: str, msg_id: str, outcome: dict, *, attempt_id: str | None = None) -> str | None:
     """Record one delivery attempt; returns the notification's status after it (failed: given up)."""
+    if opts.remote_project_dir:
+        if not attempt_id or project_dir != opts.remote_project_dir:
+            raise MiyabiError("project_transport", "delivery report does not match this project and lease")
+        return _project_call(opts, ["notify", "report", "--msg", msg_id, "--notifier", opts.notifier,
+                                    "--attempt-id", attempt_id, "--outcome", compact(outcome)]).get("status")
     if opts.remote:
         return _remote(opts, ["--project-dir", project_dir, "notify", "report", "--msg", msg_id,
                               "--outcome", compact(outcome)]).get("status")
@@ -147,6 +192,8 @@ def report(opts: Options, project_dir: str, msg_id: str, outcome: dict) -> str |
 
 def targets(opts: Options) -> dict:
     """The open notifications this notifier delivers, with their targets (the server changes nothing)."""
+    if opts.remote_project_dir:
+        return _project_call(opts, ["notify", "targets", "--project-only", "--notifier", opts.notifier])
     if opts.remote:
         return _remote(opts, ["notify", "targets", "--notifier", opts.notifier])
     from . import notify
@@ -191,6 +238,9 @@ def ensure_checked(opts: Options) -> dict:
 
 def _paths(opts: Options) -> dict[str, Path]:
     directory = state_dir()
+    if opts.remote_project_dir:
+        key = digest_json([opts.project_exec, opts.remote_project_dir]).split(":", 1)[1][:32]
+        directory = directory / "projects" / key
     return {"dir": directory, "state": directory / f"{opts.notifier}.json", "log": directory / f"{opts.notifier}.log",
             "lock": directory / "locks" / opts.notifier, "known": directory / f"known-{opts.notifier}.json",
             "closed": directory / f"closed-{opts.notifier}.json", "stop": directory / f"{opts.notifier}.stop"}
@@ -280,6 +330,8 @@ def _log(paths: dict, **fields) -> None:
 
 def _broken(opts: Options, paths: dict, known: dict, error: str, commands: dict) -> None:
     """Tell every known target that notifications are not getting through."""
+    if opts.remote_project_dir:
+        return  # Project delivery errors are logged and the leased messages remain recoverable.
     reopen = opts.remote and SESSIONS_FULL not in error  # a full master is running: reopening it does not help
     text = (f"[miyabi-mcp] notification channel broken on {opts.notifier}: {error}. Job notifications are not "
             f"being delivered; the daemon keeps retrying every {opts.poll_seconds} s. "
@@ -311,7 +363,10 @@ def _clean_inboxes(paths: dict, closed: dict) -> None:
             continue
         if not info.get("at") or datetime.fromisoformat(info["at"]) > cutoff:
             continue
-        box = delivery.inbox(paths["dir"], notification_id)
+        directory = paths["dir"]
+        if info.get("receiver_id"):
+            directory = directory / "receivers" / check_notifier(info["receiver_id"])
+        box = delivery.inbox(directory, notification_id)
         if box.is_dir():
             shutil.rmtree(box, ignore_errors=True)
             _log(paths, event="inbox_removed", notification=notification_id, status=info["status"])
@@ -347,9 +402,29 @@ def _hand_over(opts: Options, paths: dict, lock: Lock, state: dict, instance: st
     return False
 
 
+def _parent_pid(opts: Options) -> int | None:
+    value = os.environ.get("MIYABI_NOTIFYD_PARENT_PID") if opts.remote_project_dir else None
+    if not value:
+        return None
+    try:
+        pid = int(value)
+    except ValueError as exc:
+        raise MiyabiError("invalid_arguments", "MIYABI_NOTIFYD_PARENT_PID must be a positive PID") from exc
+    if pid <= 0:
+        raise MiyabiError("invalid_arguments", "MIYABI_NOTIFYD_PARENT_PID must be a positive PID")
+    return pid
+
+
+def _parent_exited(parent_pid: int | None) -> bool:
+    return parent_pid is not None and os.getppid() != parent_pid
+
+
 def run(opts: Options) -> int:
+    parent_pid = _parent_pid(opts)
+    if _parent_exited(parent_pid):
+        return 0
     paths = _paths(opts)
-    paths["dir"].mkdir(parents=True, exist_ok=True)
+    paths["dir"].mkdir(mode=0o700, parents=True, exist_ok=True)
     lock = Lock(paths["lock"], timeout=0)
     try:
         lock.acquire()
@@ -365,28 +440,54 @@ def run(opts: Options) -> int:
     write_json(paths["state"], state)
     _log(paths, event="started", pid=os.getpid(), host=short_host(), poll_seconds=opts.poll_seconds,
          started_by=opts.started_by, remote=opts.remote)
-    commands = local_commands()
+    commands = local_commands() if not opts.remote_project_dir else {}
+    receipts = None
+    if opts.remote_project_dir:
+        from .project_delivery import Receipts
+
+        receipts = Receipts(paths["dir"])
     known = read_json(paths["known"], {}) or {}
     closed = read_json(paths["closed"], {}) or {}
     idle, failures, troubled, broken_sent = 0, 0, 0, False
     reason, cleaned = "error", None
     try:
         while True:
+            if _parent_exited(parent_pid):
+                reason = "parent_exited"
+                break
             if stopping["flag"] or paths["stop"].exists():
                 reason = "stopped"
                 break
+            more = False
             try:
                 poll_started = now_iso()
                 result = poll(opts, instance)
+                if _parent_exited(parent_pid):
+                    reason = "parent_exited"
+                    break
                 failures = 0
+                if receipts:
+                    receipts.acknowledge(result.get("acknowledged", []))
                 for message in result.get("messages", []):
-                    outcome = delivery.send(message["deliver"], message["message"], state_dir=paths["dir"],
-                                            notification_id=message["notification_id"], msg_id=message["msg_id"],
-                                            commands=commands)
-                    status = report(opts, message["project_dir"], message["msg_id"], outcome)
+                    if _parent_exited(parent_pid):
+                        break
+                    if receipts:
+                        directory = paths["dir"] / "receivers" / check_notifier(message["receiver_id"])
+                        outcome = receipts.send(message, directory)
+                        status = report(opts, message["project_dir"], message["msg_id"], outcome,
+                                        attempt_id=message["attempt_id"])
+                    else:
+                        outcome = delivery.send(message["deliver"], message["message"], state_dir=paths["dir"],
+                                                notification_id=message["notification_id"], msg_id=message["msg_id"],
+                                                commands=commands)
+                        status = report(opts, message["project_dir"], message["msg_id"], outcome)
                     _log(paths, event="delivery", msg_id=message["msg_id"], outcome=outcome, notification=status)
-                    if status == "failed" and outcome.get("status") not in {"delivered", "uncertain"}:
+                    if not receipts and status == "failed" and outcome.get("status") not in {"delivered", "uncertain"}:
                         _given_up(paths, message, outcome)
+                if _parent_exited(parent_pid):
+                    reason = "parent_exited"
+                    break
+                more = bool(result.get("more"))
             except TRANSIENT as exc:
                 failures += 1
                 troubled += 1
@@ -430,28 +531,33 @@ def run(opts: Options) -> int:
                     # A listener compares its own start with when this poll began: a notification created
                     # while the poll was under way is not in `known` yet, however late the poll ended.
                     state.update(last_ok_at=now_iso(), last_ok_started_at=poll_started)
-                if idle >= opts.idle_polls:
+                if opts.idle_polls > 0 and idle >= opts.idle_polls:
                     if _hand_over(opts, paths, lock, state, instance):
                         reason = "idle"
                         break
                     idle = 0
                     continue  # resumed: poll again at once, which also tells the server it runs
             write_json(paths["state"], state)
+            if more:
+                continue
             end = time.monotonic() + opts.poll_seconds * 2 ** min(failures, 3)
             while time.monotonic() < end and not stopping["flag"] and not paths["stop"].exists():
+                if _parent_exited(parent_pid):
+                    break
                 time.sleep(min(1.0, max(0.0, end - time.monotonic())))
     except KeyboardInterrupt:
         reason = "stopped"
     finally:
         holding = lock.token is not None
         if holding:
-            state["status"] = {"idle": "exited_idle", "stopped": "stopped"}.get(reason, "failed")
+            state["status"] = {"idle": "exited_idle", "stopped": "stopped", "parent_exited": "stopped"}.get(reason, "failed")
             state["stopped_at"] = now_iso()
             write_json(paths["state"], state)
             paths["stop"].unlink(missing_ok=True)
             lock.release()
         _log(paths, event="exited", reason=reason, last_ok_at=state.get("last_ok_at"), handed_over=not holding)
-        if reason != "idle":  # an idle exit was reported by _hand_over
+        # With a dead broker there is no transport on which to report the exit.
+        if reason not in {"idle", "parent_exited"} and not _parent_exited(parent_pid):
             try:
                 poll(opts, instance, exiting=reason)
             except TRANSIENT as exc:
@@ -497,13 +603,20 @@ def listen(notification_id: str, opts: Options) -> int:
     was cancelled, delivered or closed earlier, failed, or is not this notifier's), 75 when the daemon
     cannot be kept running.
     """
+    from .notify import NOTIFICATION_ID
+
+    if opts.remote_project_dir and (not opts.receiver_id or not NOTIFICATION_ID.fullmatch(notification_id)):
+        raise MiyabiError("invalid_arguments", "a project listener needs its receiver ID and notification ID")
     try:
         ensure(opts, by="listen")
     except MiyabiError as exc:
         print(f"[miyabi-mcp] cannot start the notification daemon: {exc.message}", flush=True)
         return 75
     paths = _paths(opts)
-    box = delivery.inbox(paths["dir"], notification_id)
+    directory = paths["dir"]
+    if opts.remote_project_dir:
+        directory = directory / "receivers" / opts.receiver_id
+    box = delivery.inbox(directory, notification_id)
     started = time.time()
     last_check = time.monotonic()
     while True:

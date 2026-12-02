@@ -19,13 +19,15 @@ import sys
 import termios
 import time
 import tty
+from dataclasses import replace
 from pathlib import Path
 
 from . import context, parse, submit
 from .config import LAUNCHER, Settings
 from .ledger import Store, job_num, submit_lock
 from .pbs import Completed, Pbs
-from .util import MiyabiError, compact, hms_to_seconds, ok, read_json, within
+from .project import Receiver
+from .util import MiyabiError, compact, hms_to_seconds, ok, within
 
 
 def check_command(settings: Settings, system: str, job_id: str | None = None) -> str:
@@ -221,9 +223,12 @@ def start(settings: Settings, plan_digest: str) -> int:
     if not re.fullmatch(r"blake2b:[a-f0-9]+", plan_digest):
         raise MiyabiError("invalid_arguments", "invalid plan_digest")
     store = Store(settings)
-    saved = read_json(store.plan_path(plan_digest))
+    saved = store.read_object(store.plan_path(plan_digest))
     if not saved or not saved["plan"].get("interactive") or not within(saved.get("created_at"), submit.PLAN_TTL_S):
         raise MiyabiError("plan_expired", "unknown or expired interactive plan; call interactive_plan again")
+    if saved.get("receiver"):
+        settings = replace(settings, project_service=True, receiver=Receiver(**saved["receiver"]))
+        store = Store(settings)
     terminal = TerminalQsub(settings)
     completed = False
     result = {}
@@ -254,7 +259,7 @@ def start(settings: Settings, plan_digest: str) -> int:
             try:
                 if not job_id:
                     with submit_lock(settings):
-                        request = read_json(store.request_path(saved["arguments"]["request_key"]))
+                        request = store.read_object(store.request_path(saved["arguments"]["request_key"]))
                         record = store.read_submission(request["submit_id"]) if request else None
                         job_id = (record.get("job_id") or submit.reconcile(settings, record)) if record else None
                         if job_id and not record.get("job_id"):
