@@ -1,4 +1,0 @@
-interface:
-  display_name: "Miyabi PBS Commands (deprecated)"
-  short_description: "Deprecated: use miyabi-mcp to operate Miyabi PBS"
-  default_prompt: "miyabi-pbs-cmd is deprecated: use the miyabi-mcp tools to inspect or operate Miyabi PBS jobs."
