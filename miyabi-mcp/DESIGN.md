@@ -747,6 +747,7 @@ Miyabi 登录节点（miyabi-mcp）                         agent 所在机器�
 | `listener`（默认） | daemon 把消息写入本机收件目录就算送达。agent 用后台命令运行 `listen_command`（`notify listen --id N`），收到消息就退出，退出提示里就是通知内容。listen 还会确保 daemon 在运行。没人运行 `listen_command` 时消息就停在收件目录里：只运行 `start_command` 收不到。收件目录先到先得，不是广播 | Claude Code：agent 忙时提示排队，空闲时开始新回合；其他 agent 用 listener 时同样要运行 `listen_command` | 待实测。同一机制（后台命令退出）已在旧 waiter 上实测通过（10-30） |
 | `herdr` | `herdr agent prompt <agent> "<msg>"`，可加 `--machine`。agent 是唯一的 agent 名，或其中有 agent 的 pane id | herdr 中的任意 TUI agent（Claude Code、Codex、pi） | 11-06 联合测试中用过（目标写错的那次见 9.3）。herdr 的错误码记入投递结果（`code`）：`agent_blocked`（停在对话框）和 `agent_not_found`（名字错了，或 agent 正在重启）都稍后重试；登记时由 `notifyd ensure` 检查 agent 是否存在 |
 | `tmux` | `tmux send-keys -l` 后再按 Enter | tmux 中的 agent | 未验证，兜底 |
+| `pi` | 按 `session`（Pi bash 的 `PI_SESSION_ID`）原子写入 `~/.pi/agent/miyabi-inbox/<session>/`，由 `pi/miyabi-notify.ts` 在目标会话空闲时用 `sendMessage` 唤醒 | Pi TUI/RPC | `delivered` 表示已入箱，离线可补收；收到 `message_end` 后移除文件，最终通知仍需 `notify_ack` |
 | `codex_queue` | `codex queue --thread … --remote unix://…`，用本机的 app-server | Codex | 旧实现实测确认 21 次，需在 0.163 上复验 |
 | `command` | 运行本机 daemon 配置中具名的命令，消息 JSON 从 stdin 传入 | 自定义 | — |
 | `file` | 追加到本机的一个文件 | 轮询或其他系统 | — |

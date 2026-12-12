@@ -231,7 +231,7 @@ def _next_step(item: dict, created: bool) -> str:
     method = item["deliver"]["method"]
     if method != "listener":
         # file and command deliver somewhere the agent may not be watching: no promise of a wake-up.
-        idle = IDLE_IN_SESSION if method in {"herdr", "tmux", "codex_queue"} else ""
+        idle = IDLE_IN_SESSION if method in {"pi", "herdr", "tmux", "codex_queue"} else ""
         return ("Run daemon.start_command on the machine named by daemon.notifier now, even when a daemon seems "
                 "to be running: it is idempotent and starts one only when none runs there." + idle)
     if created:

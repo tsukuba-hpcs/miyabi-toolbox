@@ -156,6 +156,31 @@ class DaemonTests(NotifyCase):
         self.assertEqual((daemon["state"], daemon["exited"]["reason"]), ("idle_exited", "idle"))
         self.assertNotIn("hint", daemon)  # nothing is open: resting is normal
 
+    def test_pi_session_delivery(self):
+        target = {"method": "pi", "session": "pi-123"}
+        with mock.patch.dict(os.environ, HOME=str(self.user_root)):
+            self.assertIn("No inbox", delivery.check(target))
+            inbox = self.user_root / ".pi/agent/miyabi-inbox/pi-123"
+            inbox.mkdir(parents=True)
+            self.assertIsNone(delivery.check(target))
+            result = self.submit(notify={"notifier": HOST, "deliver": target})
+            self.assertIn("end your turn", result["notify"]["next"])
+            self.finish(result["job_id"])
+            daemon = self.run_cli("notifyd", "run", "--notifier", HOST, "--poll-seconds", "1", "--idle-polls", "1")
+            self.assertEqual(daemon.returncode, 0, daemon.stderr)
+            [mail] = inbox.glob("*.json")
+            data = read_json(mail)
+            self.assertIn("all 1 jobs ended", data["message"])
+            self.assertEqual(self.ok_call("notify_list")["notifications"][0]["status"], "delivered")
+            delivery.send(target, data["message"], state_dir=self.project, notification_id=data["notification"],
+                          msg_id=data["msg_id"])
+            self.assertEqual(list(inbox.glob("*.json")), [mail])
+
+    def test_pi_session_is_not_a_path(self):
+        for session in (None, "", "..", "../another", "/tmp", 123):
+            with self.subTest(session=session), self.assertRaises(MiyabiError):
+                delivery.validate_shape({"method": "pi", "session": session})
+
     def test_remote_mode_through_ssh(self):
         fake_ssh = self.bin / "fake-ssh"
         # Like ssh: drop options and the host, then let a shell parse the one remote command line.

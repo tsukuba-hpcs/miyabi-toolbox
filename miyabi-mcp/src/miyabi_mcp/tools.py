@@ -39,9 +39,11 @@ class Tool:
 
 DELIVER = {"type": "object", "description": "How the daemon on your machine delivers the notification. method: "
            "listener (default; Claude Code runs daemon.listen_command in the background), herdr (agent, machine), "
+           "pi (session: PI_SESSION_ID from Pi's bash, requires miyabi-notify.ts), "
            "tmux (target), codex_queue (thread, remote), command (name configured on your machine), file (path). "
            "daemon.start_command checks the target on that machine and fails when it cannot be reached.",
-           "properties": {"method": {"enum": ["listener", "herdr", "tmux", "codex_queue", "command", "file"]},
+           "properties": {"method": {"enum": ["listener", "pi", "herdr", "tmux", "codex_queue", "command", "file"]},
+                          "session": STR,
                           "thread": STR, "remote": STR, "codex": STR,
                           "agent": {**STR, "description": "herdr: a live agent's unique name or the pane id that "
                                     "hosts it (e.g. w5:p1), exactly as `herdr agent get <agent>` finds it on the "

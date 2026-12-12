@@ -35,11 +35,13 @@ def delivery_target(value: dict | None) -> dict:
     target = validate_shape(value)
     if target["method"] == "listener":
         return {"method": "listener"}
+    if target["method"] == "pi":
+        return {"method": "pi", "session": target["session"]}
     if target["method"] == "codex_queue":
         if not all(isinstance(target[key], str) for key in ("thread", "remote")):
             raise MiyabiError("invalid_arguments", "codex_queue requires a thread and Unix app-server address")
         return {key: target[key] for key in ("method", "thread", "remote")}
-    raise MiyabiError("invalid_arguments", "project notifications use listener or codex_queue")
+    raise MiyabiError("invalid_arguments", "project notifications use listener, pi or codex_queue")
 
 
 def receiver(meta: dict | None) -> Receiver:

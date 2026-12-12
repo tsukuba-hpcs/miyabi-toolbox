@@ -3,12 +3,15 @@
 The server only checks the shape of a delivery target (it cannot see the agent's machine); the daemon
 runs the delivery locally. listener writes the message into the local inbox that `notify listen` (a
 Claude Code background command) waits on; herdr and tmux type into an agent's terminal; codex_queue uses
-the local Codex app-server; command runs a command named in the local config; file appends to a file.
+the local Codex app-server; pi queues mail for the Pi session extension; command runs a command named
+in the local config; file appends to a file.
 """
 
 from __future__ import annotations
 
+import hashlib
 import json
+import re
 import shutil
 import subprocess
 from pathlib import Path
@@ -16,9 +19,16 @@ from typing import Any
 
 from .util import MiyabiError, append_line, compact, now_iso, write_json
 
-METHODS = {"listener", "herdr", "tmux", "codex_queue", "command", "file"}
-REQUIRED = {"herdr": ("agent",), "tmux": ("target",), "codex_queue": ("thread", "remote"), "command": ("name",),
-            "file": ("path",)}
+METHODS = {"listener", "pi", "herdr", "tmux", "codex_queue", "command", "file"}
+REQUIRED = {"pi": ("session",), "herdr": ("agent",), "tmux": ("target",), "codex_queue": ("thread", "remote"),
+            "command": ("name",), "file": ("path",)}
+
+
+def _pi_inbox(deliver: dict) -> Path:
+    session = deliver.get("session")
+    if not isinstance(session, str) or not re.fullmatch(r"[a-zA-Z0-9_-]{1,128}", session):
+        raise MiyabiError("invalid_arguments", "pi needs deliver.session = the Pi session ID")
+    return Path.home() / ".pi" / "agent" / "miyabi-inbox" / session
 
 
 def validate_shape(deliver: dict | None) -> dict:
@@ -29,6 +39,8 @@ def validate_shape(deliver: dict | None) -> dict:
     missing = [key for key in REQUIRED.get(method, ()) if not deliver.get(key)]
     if missing:
         raise MiyabiError("invalid_arguments", f"{method} delivery needs deliver.{', deliver.'.join(missing)}")
+    if method == "pi":
+        _pi_inbox(deliver)
     if method == "codex_queue" and not str(deliver["remote"]).startswith("unix:///"):
         raise MiyabiError("invalid_arguments", "codex_queue needs deliver.remote = unix:///<app-server socket>; "
                           "see `codex app-server daemon version`")
@@ -78,6 +90,8 @@ def check(deliver: dict, commands: dict | None = None) -> str | None:
     """
     method = deliver.get("method")
     try:
+        if method == "pi" and not _pi_inbox(deliver).is_dir():
+            return "No inbox for this Pi session. Load miyabi-notify.ts in the target session and verify PI_SESSION_ID."
         if method == "herdr":
             result = subprocess.run(_herdr(deliver) + ["agent", "get", deliver["agent"]], capture_output=True,
                                     text=True, timeout=30, check=False)
@@ -126,6 +140,14 @@ def send(deliver: dict, message: str, *, state_dir: Path, notification_id: str, 
     """Deliver once on this machine. Status: delivered, uncertain (may have arrived), retry or failed."""
     method = deliver["method"]
     try:
+        if method == "pi":
+            problem = check(deliver)
+            if problem:
+                return {"status": "retry", "detail": problem}
+            key = hashlib.sha256(compact([notification_id, msg_id]).encode()).hexdigest()
+            write_json(_pi_inbox(deliver) / f"{key}.json", {"notification": notification_id, "msg_id": msg_id,
+                                                          "at": now_iso(), "message": message})
+            return {"status": "delivered"}
         if method == "listener":
             write_json(inbox(state_dir, notification_id) / (msg_id.replace(":", "_") + ".json"),
                        {"msg_id": msg_id, "at": now_iso(), "message": message})

@@ -28,4 +28,9 @@ qsub -I -q interact-g -W group_list="${GROUP_ID:?Set the PBS group}" -l select=1
 
 ## 3. Long runs: miyabi-mcp
 
-Run long project workloads as batch jobs through the `miyabi-mcp` tools
+Run long project workloads as batch jobs through the `miyabi-mcp` tools.
+
+In a persistent Pi session with `miyabi-notify.ts` loaded, read `printenv PI_SESSION_ID` in Pi's bash
+and set `notify.deliver` to `{"method":"pi","session":"<actual ID>"}` in both plan and submission
+(unless the project proxy binds the receiver). Run the returned `daemon.start_command` on Pi's machine.
+When notified, verify the outputs and `notify_ack` the final message.

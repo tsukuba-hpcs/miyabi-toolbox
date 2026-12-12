@@ -124,7 +124,8 @@ service holds a project lock for its lifetime. The ordinary server and CLI can s
 The proxy authenticates its local sessions and replaces `params._meta["miyabi/session"]` with an object
 containing `version: 1`, `role: "agent"`, `receiver_id`, and `notifier_id`. IDs are stable, at most
 128 characters, and use letters, digits, dots, underscores, or hyphens, beginning with a letter or digit.
-The proxy can set `deliver` to a validated `codex_queue` route with a thread and local Unix socket.
+The proxy can set `deliver` to a validated `codex_queue` route with a thread and local Unix socket,
+or a `pi` route with a session ID. A Pi route must be bound by the proxy, not overridden by tool arguments.
 The default is `listener`. The trusted stdio parent owns this identity binding. The service checks the
 project and refuses a notification, plan, retry, or acknowledgment scoped to a different receiver.
 Every project-mode submission uses a stable `request_key`.
@@ -362,6 +363,34 @@ that result with a new key. Re-plan after plan expiry; use a new key only for an
 
 ## Notifications
 
+### Pi sessions
+
+Pi started at the trusted `miyabi-toolbox` repository root discovers the project extension on `/reload`.
+For other projects, install it once on the machine running Pi and `notifyd`, from this `miyabi-mcp` directory:
+
+```bash
+mkdir -p ~/.pi/agent/extensions
+ln -s "$PWD/pi/miyabi-notify.ts" ~/.pi/agent/extensions/miyabi-notify.ts
+```
+
+Use `/reload` in Pi (or start `pi -e ./pi/miyabi-notify.ts` instead of installing). In Pi's **bash tool**,
+read `printenv PI_SESSION_ID`. Use its actual value, not the variable name, in both dry run and submission:
+
+```json
+{"notify":{"deliver":{"method":"pi","session":"<PI_SESSION_ID>"}}}
+```
+
+For existing jobs use the same `deliver` object in `notify_create` or `notify_update`. Run the returned
+`daemon.start_command` on Pi's machine, not `listen_command`. Restart any pre-upgrade server and daemon.
+`ensure` checks for the session inbox, not a live Pi process. `delivered` means queued under
+`~/.pi/agent/miyabi-inbox/<session>/` on that machine. Only the matching TUI/RPC session reads it,
+including after `/resume`. The extension checks every five seconds while idle and starts a model turn
+with a visible custom message. Keep only one copy of that session open. Crashes can cause repeats;
+verify job outputs and acknowledge the final notification as usual. Notification data is not authorization
+for further work.
+
+### Registering and receiving notifications
+
 A notification tells an agent that jobs ended, whether it is busy or idle. One notification covers a group:
 
 ```json
@@ -388,7 +417,7 @@ own machine.
   notice is the message. The daemon delivers by writing to the machine's inbox, so a message nobody listens
   for is never seen: `start_command` alone does not show it. This holds for any agent, not only Claude Code.
 - An agent that cannot use a background command chooses a `deliver` that reaches it and runs `start_command`:
-  `herdr` (`agent`: a unique agent name or the pane id of a pane hosting the agent), `tmux` (`target`),
+  `pi` (`session`, see below), `herdr` (`agent`: a unique agent name or the pane id of a pane hosting the agent), `tmux` (`target`),
   `codex_queue` (`thread`, `remote`), `command` (a name in the machine's config) or `file` (`path`). tmux and
   codex_queue are not yet verified live.
 - `start_command` also checks, on that machine, the target of every open notification of the notifier: a herdr
@@ -400,7 +429,7 @@ own machine.
   `notify_update(deliver=...)` on a failed notification delivers its final message again.
 
 Once the receiver runs, an agent with no work left that does not need the jobs ends its turn: the listener's
-exit (or the herdr, tmux or codex_queue message) wakes it. Waiting with `sleep`, `job_get` or one `job_wait`
+exit (or the pi, herdr, tmux or codex_queue message) wakes it. Waiting with `sleep`, `job_get` or one `job_wait`
 after another only spends turns. The `next` of a submission or `notify_create` says so. An agent whose
 session ends with its turn (`claude -p`, `codex exec`) cannot wait that way, since its background listener
 dies with it: it runs `listen_command` in the foreground instead. A submission without `notify` gets a `next`
@@ -499,6 +528,7 @@ bin/miyabi-mcp --project-dir <dir> ledger --format smooth-research --jsonl > obs
 
 ```bash
 uv sync && .venv/bin/python -m unittest discover -s tests -v     # fake PBS and fake ssh; submits nothing
+node --test tests/pi-notify.test.mjs                            # Node 24+, simulated Pi session
 ```
 
 The fake PBS replays anonymized output captured on miyabi-g1 (2026-10-30).
