@@ -1,0 +1,414 @@
+#!/usr/bin/env python3
+"""miyabi-sync: publish a local Git commit as a read-only snapshot on Miyabi.
+
+    miyabi-sync --project-dir /work/<group>/<user>/<project> [--host miyabi-g] [--allow-dirty] [REVISION]
+
+The commit's `git archive` becomes <project>/snapshots/<full commit>/, read-only, with a
+.miyabi-snapshot.json manifest. stdout carries exactly one JSON object, also on failure; explanations go to
+stderr. Design and rationale: design/miyabi-workspace.md in miyabi-toolbox. Standard library only.
+
+Publication, all on the login node's file system:
+1. one ssh session checks the target: a complete snapshot of this commit is reused, anything else there is an
+   error, never overwritten;
+2. the archive is built locally into a temporary file and hashed; a second ssh session receives it into a
+   temporary file under snapshots/, compares size and sha256, extracts it into a temporary directory there,
+   writes the manifest, removes write permission and renames the directory into place (rename(2): it never
+   replaces a non-empty directory). GNU tar exits 0 on a stream cut at a member boundary, so the hash, not
+   tar's status, decides whether a transfer is complete.
+"""
+
+from __future__ import annotations
+
+import argparse
+import hashlib
+import json
+import os
+import shlex
+import socket
+import subprocess
+import sys
+import tempfile
+import time
+
+TOOL = "miyabi-sync"
+FORMAT = 1
+DEFAULT_HOST = "miyabi-g"
+DEFAULT_REMOTE_PYTHON = "/usr/bin/python3"
+DEFAULT_MAX_BYTES = 256 << 20
+MANIFEST = ".miyabi-snapshot.json"
+PUBLISHED_REF = "refs/miyabi/published/"
+# ssh's master connection carries at most 10 sessions at once on Miyabi; past that the mux client prints this
+# and falls back to a direct connection that BatchMode cannot log in with (see miyabi-mcp's notifyd).
+REFUSED = "Session open refused by peer"
+SESSION_RETRY_S = (2.0, 5.0)
+
+
+class SyncError(Exception):
+    def __init__(self, code: str, message: str, **details):
+        super().__init__(message)
+        self.code, self.message, self.details = code, message, details
+
+
+# -- the remote side: run by the login node's /usr/bin/python3 (3.9), standard library only -----------------------
+
+REMOTE = r'''
+import errno, hashlib, json, os, shutil, signal, socket, stat, subprocess, sys, time
+
+MANIFEST = ".miyabi-snapshot.json"
+TOOL = "miyabi-sync"
+
+
+def out(**data):
+    sys.stdout.write(json.dumps(data) + "\n")
+    sys.stdout.flush()
+
+
+def fail(code, message, **details):
+    out(ok=False, error=dict(code=code, message=message, **details))
+    sys.exit(3)
+
+
+def on_signal(number, frame):
+    raise SystemExit(4)
+
+
+for name in ("SIGHUP", "SIGTERM", "SIGINT", "SIGPIPE"):
+    signal.signal(getattr(signal, name), on_signal)
+
+
+def writable(top, limit=5):
+    """Up to limit paths in top, top included, that still carry a write bit (symlinks have none of their own)."""
+    found = []
+    for root, dirs, files in os.walk(top):
+        for path in ([root] if root == top else []) + [os.path.join(root, name) for name in dirs + files]:
+            mode = os.lstat(path).st_mode
+            if not stat.S_ISLNK(mode) and mode & 0o222:
+                found.append(path)
+                if len(found) >= limit:
+                    return found
+    return found
+
+
+def inspect(target, commit):
+    """('absent'|'reusable'|'conflict', detail) for the snapshot directory of commit."""
+    try:
+        mode = os.lstat(target).st_mode
+    except FileNotFoundError:
+        return "absent", None
+    if not stat.S_ISDIR(mode):
+        return "conflict", "exists and is not a directory"
+    path = os.path.join(target, MANIFEST)
+    try:
+        with open(path, encoding="utf-8") as stream:
+            manifest = json.load(stream)
+    except FileNotFoundError:
+        return "conflict", "has no " + MANIFEST + ": not published by " + TOOL + " (unknown origin or incomplete)"
+    except (OSError, ValueError) as exc:
+        return "conflict", MANIFEST + " is unreadable: " + str(exc)
+    if not isinstance(manifest, dict) or manifest.get("tool") != TOOL or manifest.get("commit") != commit:
+        return "conflict", MANIFEST + " names another tool or commit"
+    left = writable(target)
+    if left:
+        return "conflict", "is still writable: " + ", ".join(left)
+    return "reusable", manifest
+
+
+def chmod_tree(top, add):
+    """Add (add=True: u+w) or remove (a-w) write permission below and including top; symlinks are skipped."""
+    for root, dirs, files in os.walk(top, topdown=add):
+        for name in dirs + files:
+            path = os.path.join(root, name)
+            mode = os.lstat(path).st_mode
+            if not stat.S_ISLNK(mode):
+                os.chmod(path, (mode | 0o200) if add else (mode & ~0o222))
+    mode = os.lstat(top).st_mode
+    os.chmod(top, (mode | 0o200) if add else (mode & ~0o222))
+
+
+def remove(path):
+    if os.path.lexists(path):
+        if os.path.isdir(path) and not os.path.islink(path):
+            os.chmod(path, os.lstat(path).st_mode | 0o700)
+            chmod_tree(path, add=True)
+            shutil.rmtree(path)
+        else:
+            os.unlink(path)
+
+
+def locate(project, commit):
+    if not os.path.isabs(project):
+        fail("invalid_arguments", "the project directory must be absolute: " + project)
+    if not os.path.isdir(project):
+        fail("project_missing", "the project directory does not exist on " + socket.gethostname() + ": " + project)
+    if len(commit) not in (40, 64) or any(c not in "0123456789abcdef" for c in commit):
+        fail("invalid_arguments", "not a full commit id: " + commit)
+    return os.path.join(project, "snapshots"), os.path.join(project, "snapshots", commit)
+
+
+def check(project, commit):
+    _, target = locate(project, commit)
+    state, detail = inspect(target, commit)
+    if state == "conflict":
+        fail("target_conflict", target + " " + detail + "; nothing was overwritten", snapshot=target)
+    out(ok=True, state=state, snapshot=target, manifest=detail if state == "reusable" else None)
+
+
+def publish(project, commit, size, digest, manifest_json):
+    snapshots, target = locate(project, commit)
+    size = int(size)
+    os.makedirs(snapshots, exist_ok=True)
+    state, detail = inspect(target, commit)
+    if state == "reusable":
+        sys.stdin.buffer.read()  # let the sender finish; the stream is not needed
+        out(ok=True, reused=True, snapshot=target, manifest=detail)
+        return
+    if state == "conflict":
+        fail("target_conflict", target + " " + detail + "; nothing was overwritten", snapshot=target)
+    host = socket.gethostname().split(".")[0]
+    stem = os.path.join(snapshots, ".tmp-%s-%s-%d-%s" % (commit[:12], host, os.getpid(),
+                                                         time.strftime("%Y%m%dT%H%M%S")))
+    work, archive = stem, stem + ".tar"
+    published = False
+    try:
+        os.mkdir(work)  # fails if the name exists: never another publisher's directory
+        received, hasher = 0, hashlib.sha256()
+        with open(archive, "xb") as stream:
+            while True:
+                block = sys.stdin.buffer.read(1 << 20)
+                if not block:
+                    break
+                received += len(block)
+                if received > size:
+                    fail("transfer_incomplete", "received more than the %d bytes announced" % size)
+                hasher.update(block)
+                stream.write(block)
+        if received != size or hasher.hexdigest() != digest:
+            fail("transfer_incomplete", "received %d of %d bytes, sha256 %s (expected %s); nothing was published"
+                 % (received, size, hasher.hexdigest(), digest))
+        result = subprocess.run(["tar", "-x", "-f", archive, "-C", work], stdout=subprocess.PIPE,
+                                stderr=subprocess.PIPE, universal_newlines=True)
+        if result.returncode != 0:
+            fail("extract_failed", "tar failed: " + result.stderr.strip()[-1000:])
+        manifest = json.loads(manifest_json)
+        manifest.update(published_at=time.strftime("%Y-%m-%dT%H:%M:%S%z"), published_on=host)
+        path = os.path.join(work, MANIFEST)
+        if os.path.lexists(path):
+            fail("manifest_clash", "the commit itself contains " + MANIFEST)
+        with open(path, "x", encoding="utf-8") as stream:
+            json.dump(manifest, stream, indent=2, sort_keys=True)
+            stream.write("\n")
+        chmod_tree(work, add=False)
+        # rename(2) replaces at most an empty directory; a non-empty one (a concurrent publisher's snapshot)
+        # makes it fail. Plain `mv` would move the directory INTO an existing one instead.
+        if not os.path.lexists(target):
+            try:
+                os.rename(work, target)
+                published = True
+            except OSError as exc:
+                if exc.errno not in (errno.EEXIST, errno.ENOTEMPTY, errno.EISDIR, errno.ENOTDIR):
+                    raise
+        if not published:
+            state, detail = inspect(target, commit)
+            if state == "reusable":
+                out(ok=True, reused=True, snapshot=target, manifest=detail)
+                return
+            fail("target_conflict", target + " appeared during publication and " + str(detail)
+                 + "; nothing was overwritten", snapshot=target)
+        out(ok=True, reused=False, snapshot=target, manifest=manifest)
+    except OSError as exc:
+        fail("remote_io", "%s: %s" % (type(exc).__name__, exc))
+    finally:
+        for path in (archive,) + (() if published else (work,)):
+            try:
+                remove(path)
+            except OSError as exc:
+                sys.stderr.write("miyabi-sync: could not remove %s: %s\n" % (path, exc))
+
+
+def main(argv):
+    command = argv[0] if argv else ""
+    if command == "check" and len(argv) == 3:
+        check(*argv[1:])
+    elif command == "publish" and len(argv) == 6:
+        publish(*argv[1:])
+    else:
+        fail("invalid_arguments", "usage: check PROJECT COMMIT | publish PROJECT COMMIT SIZE SHA256 MANIFEST")
+
+
+main(sys.argv[1:])
+'''
+
+
+# -- local side --------------------------------------------------------------------------------------------------
+
+def git(repo: str, *args: str, check: bool = True) -> str:
+    result = subprocess.run(["git", "-C", repo, *args], capture_output=True, text=True, check=False)
+    if check and result.returncode != 0:
+        raise SyncError("git_failed", f"git {' '.join(args)}: {result.stderr.strip()[-1000:]}")
+    return result.stdout.strip()
+
+
+def resolve(repo: str, revision: str) -> tuple[str, str, str]:
+    top = git(repo, "rev-parse", "--show-toplevel", check=False)
+    if not top:
+        raise SyncError("not_a_repository", f"{repo} is not inside a Git working tree")
+    result = subprocess.run(["git", "-C", top, "rev-parse", "--verify", "--quiet", f"{revision}^{{commit}}"],
+                            capture_output=True, text=True, check=False)
+    commit = result.stdout.strip()
+    if result.returncode != 0 or not commit:
+        raise SyncError("unknown_revision", f"{revision!r} does not name a commit in {top}")
+    return top, commit, git(top, "rev-parse", f"{commit}^{{tree}}")
+
+
+def dirty_paths(top: str) -> list[str]:
+    """Staged, unstaged and untracked (not ignored) paths: what `git archive` of HEAD would leave out."""
+    status = git(top, "status", "--porcelain", "--untracked-files=normal")
+    return [line[3:] for line in status.splitlines() if line.strip()]
+
+
+def build_archive(top: str, commit: str, max_bytes: int) -> tuple[str, int, str]:
+    """The commit's tar archive in a temporary file (git archive runs from the top level: from a subdirectory it
+    would archive only that subdirectory), with its size and sha256."""
+    handle, path = tempfile.mkstemp(prefix="miyabi-sync-", suffix=".tar")
+    try:
+        with os.fdopen(handle, "wb") as stream:
+            result = subprocess.run(["git", "-C", top, "archive", "--format=tar", commit], stdout=stream,
+                                    stderr=subprocess.PIPE, check=False)
+        if result.returncode != 0:
+            raise SyncError("git_failed", "git archive: " + result.stderr.decode(errors="replace").strip()[-1000:])
+        size = os.path.getsize(path)
+        if size > max_bytes:
+            raise SyncError("archive_too_large", f"the archive has {size} bytes, above --max-bytes {max_bytes}: "
+                            "miyabi-sync is for small source repositories; keep data and environments out of Git")
+        hasher = hashlib.sha256()
+        with open(path, "rb") as stream:
+            for block in iter(lambda: stream.read(1 << 20), b""):
+                hasher.update(block)
+        return path, size, hasher.hexdigest()
+    except BaseException:
+        os.unlink(path)
+        raise
+
+
+def remote(host: str, python: str, args: list[str], stdin_path: str | None = None, timeout: float = 600) -> dict:
+    """Run the remote helper over one ssh session; retry only when the master refused to open the session."""
+    ssh = shlex.split(os.environ.get("MIYABI_SYNC_SSH", "ssh"))
+    # ssh hands the remote shell one command line: quote every argument.
+    command = " ".join(shlex.quote(a) for a in [python, "-I", "-B", "-c", REMOTE, *args])
+    argv = [*ssh, "-T", "-o", "BatchMode=yes", host, command]
+    waits = tuple(float(w) for w in os.environ["MIYABI_SYNC_RETRY_S"].split(",")) \
+        if os.environ.get("MIYABI_SYNC_RETRY_S") else SESSION_RETRY_S
+    for wait in (*waits, None):
+        stdin = open(stdin_path, "rb") if stdin_path else subprocess.DEVNULL
+        try:
+            process = subprocess.run(argv, stdin=stdin, capture_output=True, timeout=timeout, check=False)
+        except subprocess.TimeoutExpired:
+            raise SyncError("ssh_timeout", f"ssh to {host} did not finish in {timeout:.0f} s") from None
+        except OSError as exc:
+            raise SyncError("ssh_failed", f"cannot run ssh: {exc}") from None
+        finally:
+            if stdin_path:
+                stdin.close()
+        stdout = process.stdout.decode(errors="replace")
+        stderr = process.stderr.decode(errors="replace")
+        refused = REFUSED in stderr and not stdout.strip()  # nothing ran remotely
+        if not refused or wait is None:
+            break
+        time.sleep(wait)
+    if stderr.strip():
+        sys.stderr.write("".join(f"{host}: {line}\n" for line in stderr.strip().splitlines()[-20:]))
+    try:
+        data = json.loads(stdout.strip().splitlines()[-1])
+    except (IndexError, ValueError):
+        detail = (stderr or stdout).strip()[-500:]
+        if refused:
+            raise SyncError("ssh_sessions_full", f"the ssh master connection to {host} refused another session "
+                            f"({len(waits) + 1} tries): it carries at most 10 at once, and every MCP "
+                            "client that reaches Miyabi through it holds one; close the ones no longer needed. "
+                            f"ssh said: {detail}") from None
+        raise SyncError("ssh_failed", f"ssh to {host} failed (exit {process.returncode}): {detail}") from None
+    if not data.get("ok"):
+        error = data.get("error") or {}
+        raise SyncError(error.pop("code", "remote_failed"), error.pop("message", "remote helper failed"), **error)
+    return data
+
+
+def sync(args: argparse.Namespace) -> dict:
+    top, commit, tree = resolve(args.repo, args.revision)
+    head = git(top, "rev-parse", "--verify", "--quiet", "HEAD", check=False)
+    dirty = False
+    if commit == head:
+        changed = dirty_paths(top)
+        if changed and not args.allow_dirty:
+            raise SyncError("dirty_worktree", f"{len(changed)} path(s) differ from {commit[:12]} and would not be "
+                            "published (" + ", ".join(changed[:8]) + (", …" if len(changed) > 8 else "") + "). "
+                            "Commit them first, or pass --allow-dirty to publish the commit without them",
+                            paths=changed[:50])
+        dirty = bool(changed)
+        if dirty:
+            print(f"miyabi-sync: warning: publishing {commit[:12]} WITHOUT {len(changed)} uncommitted path(s)",
+                  file=sys.stderr)
+    pushed = bool(git(top, "for-each-ref", "--contains", commit, "--format=%(refname)", "refs/remotes"))
+    # Keep the commit reachable after a rebase or amend, so gc never drops code a snapshot was made from.
+    git(top, "update-ref", PUBLISHED_REF + commit, commit)
+    base = {"host": args.host, "commit": commit, "tree": tree}
+    found = remote(args.host, args.remote_python, ["check", args.project_dir, commit], timeout=args.timeout)
+    if found["state"] == "reusable":
+        manifest = found["manifest"]
+        result = {**base, "archive_sha256": manifest.get("archive_sha256"), "snapshot": found["snapshot"],
+                  "reused": True}
+    else:
+        path, size, digest = build_archive(top, commit, args.max_bytes)
+        try:
+            manifest = {"tool": TOOL, "format": FORMAT, "commit": commit, "tree": tree, "archive_sha256": digest,
+                        "archive_bytes": size, "source_host": socket.gethostname().split(".")[0]}
+            done = remote(args.host, args.remote_python,
+                          ["publish", args.project_dir, commit, str(size), digest, json.dumps(manifest)],
+                          stdin_path=path, timeout=args.timeout)
+        finally:
+            os.unlink(path)
+        result = {**base, "archive_sha256": done["manifest"].get("archive_sha256"), "snapshot": done["snapshot"],
+                  "reused": bool(done.get("reused"))}
+    if not pushed:
+        print(f"miyabi-sync: note: {commit[:12]} is on no remote-tracking branch; push it, or keep "
+              f"{PUBLISHED_REF}{commit}, before deleting its snapshot", file=sys.stderr)
+    return {"ok": True, **result, "dirty": dirty, "pushed": pushed}
+
+
+def parse(argv: list[str]) -> argparse.Namespace:
+    parser = argparse.ArgumentParser(prog=TOOL, description="Publish a local Git commit as a read-only snapshot "
+                                     "under <project>/snapshots/<commit>/ on Miyabi. stdout: one JSON object.")
+    parser.add_argument("revision", nargs="?", default="HEAD", help="commit to publish (default HEAD)")
+    parser.add_argument("--project-dir", required=True, help="absolute project directory on the login node")
+    parser.add_argument("--host", default=os.environ.get("MIYABI_SYNC_HOST", DEFAULT_HOST),
+                        help=f"ssh alias of the login node (default {DEFAULT_HOST})")
+    parser.add_argument("--repo", default=".", help="local repository (default: the current directory)")
+    parser.add_argument("--allow-dirty", action="store_true",
+                        help="publish HEAD although the working tree has uncommitted changes (they are left out)")
+    parser.add_argument("--remote-python", default=DEFAULT_REMOTE_PYTHON,
+                        help=f"Python 3.9+ on the login node (default {DEFAULT_REMOTE_PYTHON})")
+    parser.add_argument("--max-bytes", type=int, default=DEFAULT_MAX_BYTES,
+                        help=f"refuse archives larger than this (default {DEFAULT_MAX_BYTES})")
+    parser.add_argument("--timeout", type=float, default=600, help="seconds per ssh session (default 600)")
+    return parser.parse_args(argv)
+
+
+def main(argv: list[str] | None = None) -> int:
+    try:
+        args = parse(sys.argv[1:] if argv is None else argv)
+    except SystemExit as exc:  # argparse already wrote help or the error to stderr
+        if exc.code:
+            print(json.dumps({"ok": False, "error": {"code": "invalid_arguments", "message": "see stderr"}}))
+        return int(exc.code or 0)
+    try:
+        result = sync(args)
+    except SyncError as exc:
+        print(f"miyabi-sync: {exc.code}: {exc.message}", file=sys.stderr)
+        print(json.dumps({"ok": False, "error": {"code": exc.code, "message": exc.message, **exc.details}}))
+        return 1
+    print(json.dumps(result))
+    return 0
+
+
+if __name__ == "__main__":
+    sys.exit(main())

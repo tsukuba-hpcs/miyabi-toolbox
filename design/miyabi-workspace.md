@@ -1,6 +1,6 @@
 # miyabi-workspace：本地开发，Miyabi 跑实验
 
-设计提案，尚未实现。`miyabi-workspace` 是 `miyabi-toolbox` 中与 `miyabi-mcp` 并列的独立组件。它只解决一个问题：**让远端作业使用本地 Git 中确定版本的代码，且后续开发不影响已排队的作业。**
+第一版已实现，见 [miyabi-workspace](../miyabi-workspace/SKILL.md)；本文记录设计依据，与实际行为不符时以实现为准并更新本文。`miyabi-workspace` 是 `miyabi-toolbox` 中与 `miyabi-mcp` 并列的独立组件。它只解决一个问题：**让远端作业使用本地 Git 中确定版本的代码，且后续开发不影响已排队的作业。**
 
 ## 组件边界
 
@@ -12,7 +12,7 @@
 
 不新增 MCP Server、后台同步、远端开发分支或第二份作业账本。只使用 CLI 和 SSH 也能发布代码。
 
-实现时同步更新：[miyabi-mcp DESIGN.md](../miyabi-mcp/DESIGN.md) §11.1 仍写着由 smooth-research 的 skill 配合 pi-env-mcp `upload` 制作快照、PBS 日志放在默认的 `.miyabi-mcp/logs/`，应改为指向本组件；toolbox README 的 skill 表和安装说明加入本组件。
+[miyabi-mcp DESIGN.md](../miyabi-mcp/DESIGN.md) §11.1 原先写着由 smooth-research 的 skill 配合 pi-env-mcp `upload` 制作快照、PBS 日志放在默认的 `.miyabi-mcp/logs/`，已改为指向本组件；toolbox README 的 skill 表和安装说明已加入本组件。
 
 ## 一次配置
 
@@ -65,13 +65,14 @@ stdout 只输出一个 JSON 对象，供 Agent 直接取值。失败时同样输
 `reused` 表示复用了已有快照；`dirty` 只在 `--allow-dirty` 时可能为 true，表示工作树有未随传的修改；`pushed` 表示该 commit 能否从本地已知的远端跟踪分支到达。
 
 1. **确定版本。** 在本地把指定 revision 解析成完整 commit `rev`，后续只用这个值。只发布已提交内容，不上传 `.git`、本地环境或研究库。`rev` 是当前 HEAD 而工作树、暂存区有修改或有未被忽略的未跟踪文件时，默认拒绝，否则 Agent 会以为刚做的修改已在远端运行；`--allow-dirty` 才放行，快照仍只含 commit 内容。发布前建本地 ref `refs/miyabi/published/<rev>`，使该 commit 在 rebase、amend 后不被 gc 回收。`pushed: false` 时提醒推送：否则快照可能是这份代码唯一的副本。
-2. **复用或传输。** 第一个 SSH 会话检查目标：`P/snapshots/$rev` 内有 `.miyabi-snapshot.json`、其中 commit 与 `rev` 一致且整个目录不可写时，直接复用。目标存在但不满足这些条件（来源不明、不完整或可写）时报错，不覆盖。目标不存在时，本地先计算 `git archive "$rev"` 输出的 sha256（同一 commit、git 版本与配置下输出确定），再在第二个 SSH 会话中于 `snapshots/` 内建唯一临时目录 `.tmp-<rev>-<主机>-<pid>-<时间>`，用 `git archive "$rev" | ssh -T miyabi-g …` 解包，并在同一会话内完成：
-   - 边接收边计算 sha256，与本地值一致且 `tar` 退出 0 才继续；本地同时检查 `git archive` 与 `ssh` 的退出码。只看 `tar` 的退出码不够：GNU tar 1.35 实测，流恰好断在文件边界时退出 0，只解出部分文件。
+2. **复用或传输。** 第一个 SSH 会话检查目标：`P/snapshots/$rev` 内有 `.miyabi-snapshot.json`、其中 commit 与 `rev` 一致且整个目录不可写时，直接复用。目标存在但不满足这些条件（来源不明、不完整或可写）时报错，不覆盖。目标不存在时，本地先把 `git archive "$rev"`（在仓库顶层执行：从子目录执行只会打包该子目录）写入临时文件，检查其退出码并计算大小和 sha256；归档超过 256 MiB（`--max-bytes`）时拒绝。再在第二个 SSH 会话中于 `snapshots/` 内建唯一临时目录 `.tmp-<commit 前 12 位>-<登录节点>-<远端 pid>-<时间>`，把归档送入同名的 `.tar` 临时文件，并在同一会话内完成：
+   - 收到的字节数和 sha256 都与本地值一致，才用 `tar` 解包到临时目录，且 `tar` 须退出 0。只看 `tar` 的退出码不够：GNU tar 1.35 实测，流恰好断在文件边界时退出 0，只解出部分文件。先核对再解包，也不依赖 `git archive` 两次输出相同。
    - 写入 `.miyabi-snapshot.json`（commit、tree、archive_sha256、工具版本、发布时间），然后 `chmod -R a-w`。
    - 再次确认目标不存在后，用 `mv -T`（即 rename(2)）原子改名为 `snapshots/$rev`。不能用普通 `mv`：目标若已是可写目录，它会把临时目录挪进去并返回 0。`mv -T` 拒绝非空目标；检查与改名之间的窗口最多替换一个空目录，不会覆盖已有内容。
    - 临时目录必须与目标同在 `snapshots/` 下：同一文件系统内改名才原子；而且去掉写权限后，把目录移到另一父目录还需要该目录自身的写权限（更新 `..`），会以 EACCES 失败。
-3. **并发与失败。** 同一版本并发发布时，改名失败的一方核对并复用先完成的快照，删除自己的临时目录。失败时返回非零，只清理自己的临时目录：它可能已去掉写权限，先 `chmod -R u+w` 再删除。传输中断不能让半份代码成为可复用快照。进程被强行终止时会留下 `.tmp-*`，名字中的主机、pid 和时间用于确认发布者已不在运行，之后手动删除。
-4. **SSH 会话。** 一次发布最多用两个 SSH 会话，均为 `ssh -T -o BatchMode=yes`，经已打开的主连接。一个主连接同时最多承载 10 个会话（见 miyabi-mcp README）；遇到 `Session open refused` 时像 notifyd 一样重试两次，仍失败则返回 `ssh_sessions_full`。
+3. **并发与失败。** 同一版本并发发布时，改名失败的一方核对并复用先完成的快照，删除自己的临时目录。失败时返回非零，只清理自己的临时目录：它可能已去掉写权限，先 `chmod -R u+w` 再删除。传输中断不能让半份代码成为可复用快照。进程被强行终止时会留下 `.tmp-*`，名字中的登录节点、pid 和时间用于确认发布者已不在运行，之后手动删除。
+4. **远端执行。** 远端逻辑是一段标准库 Python，CLI 把它作为 `python3 -I -B -c` 的参数随 ssh 发送，由登录节点的 `/usr/bin/python3`（3.9，`--remote-python` 可改）执行，远端不需要安装任何东西。
+5. **SSH 会话。** 一次发布最多用两个 SSH 会话，均为 `ssh -T -o BatchMode=yes`，经已打开的主连接。一个主连接同时最多承载 10 个会话（见 miyabi-mcp README）；遇到 `Session open refused` 时像 notifyd 一样重试两次，仍失败则返回 `ssh_sessions_full`。
 
 第一版适用于小型、可直接由 Git 导出的源码仓库。依赖 submodule、LFS、导出过滤（`export-ignore`、`export-subst`）或外部软链接的项目需另行核对实际材料。数据与计算环境版本另记，不能仅凭 commit 推断。登录节点只做轻量传输和检查，测试、构建和项目代码遵循 [miyabi-basic](../miyabi-basic/SKILL.md)。
 

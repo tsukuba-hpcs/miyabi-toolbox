@@ -888,18 +888,17 @@ open ─封口─▶ sealed ─条件满足或超时─▶ fired ─投递─▶
 | miyabi-mcp | PBS 语义：平面判定、提交（项目组、队列、walltime、上限）、查询（含 `-H -f`）、取消、等待与通知、用量、PBS 状态 → `execution_state`/`outcome` 的映射、作业台账 | 研究记录、文件传输、任意执行 |
 | smooth-research | 研究语义：RunSpec、attempt、绑定、观测排序与去重、结果、证据 | 调度、SSH、轮询 |
 
-代码快照由 smooth-research 的 skill 配合 pi-env-mcp 完成，步骤如下。miyabi-mcp 在这里只负责在提交检查中提示可写的代码目录（8.3）。
+代码快照由 [miyabi-workspace](../miyabi-workspace/SKILL.md) 的 `miyabi-sync` 在工作站完成（设计见 [design/miyabi-workspace.md](../design/miyabi-workspace.md)）。miyabi-mcp 在这里只负责在提交检查中提示可写的代码目录（8.3）。
 
-1. 本地 `git archive <commit>` 打包；
-2. 用 pi-env-mcp 的 `upload` 上传到 `<remote_root>/snapshots/<commit>.tar`；
-3. 在远端解压为只读的 `snapshots/<commit>/`；
-4. 作业从快照运行，输出写到 `<remote_root>/runs/<attempt>/`。
+1. 本地把 `git archive <commit>` 写入临时文件并计算 sha256；
+2. 经 ssh 传到项目目录的 `snapshots/` 下，核对大小和 sha256 后解包到临时目录，写入 `.miyabi-snapshot.json`，去掉写权限，再用 rename(2) 原子改名为只读的 `snapshots/<commit>/`；
+3. 每次投递新建 `runs/<run>/`，作业从快照运行（`workdir` 为快照），参数和输出都在运行目录，`request_key` 与 `client_ref` 取 run 名。
 
-建议 `<remote_root>` 就取项目目录（7.1），这样快照、运行输出和 `.miyabi-mcp/` 台账都在同一处，也都在 /work 上。smooth-research 的 skill 已按此编写（commit 6ec70cb），并约定：
+快照、运行输出和 `.miyabi-mcp/` 台账都在项目目录（7.1）下，也都在 /work 上。仍有效的约定：
 
-- 一个研究项目对应一个远端项目目录，不共用。因为 `request_key`（`sr:<ATT>`）只在项目内唯一，共用会撞键。
+- 一个研究项目对应一个远端项目目录，不共用。因为 `request_key` 只在项目内唯一，共用会撞键。
 - `.miyabi-mcp/` 由 miyabi-mcp 管理，agent 不直接修改。
-- PBS 日志用默认位置 `.miyabi-mcp/logs/`，日志尾部通过 `job_get` 查看。
+- PBS 日志写到运行目录的 `pbs.log`（`output` 参数）；`job_get` 读作业自己的输出路径，日志尾部照样可查。
 
 ### 11.2 Observation 和 Usage 的映射
 

@@ -1,3 +1,5 @@
 # Each skill keeps its own .gitignore for caches, secrets and runtime state.
 # skill-creator writes eval workspaces next to the skill directory.
 /*-workspace/
+# ...but miyabi-workspace is a skill, not an eval workspace.
+!/miyabi-workspace/

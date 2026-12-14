@@ -1,0 +1,4 @@
+interface:
+  display_name: "Miyabi Workspace"
+  short_description: "Develop locally, run on Miyabi from read-only commit snapshots"
+  default_prompt: "Use $miyabi-workspace to run this commit as a Miyabi job."
