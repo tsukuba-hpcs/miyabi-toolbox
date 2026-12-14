@@ -1,0 +1,12 @@
+{
+  "mcpServers": {
+    "miyabi-mcp": {
+      "command": "./miyabi-mcp/bin/miyabi-mcp",
+      "args": [
+        "serve",
+        "--project-dir",
+        "."
+      ]
+    }
+  }
+}
