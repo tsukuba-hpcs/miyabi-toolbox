@@ -262,8 +262,19 @@ def resolve(repo: str, revision: str) -> tuple[str, str, str]:
 
 def dirty_paths(top: str) -> list[str]:
     """Staged, unstaged and untracked (not ignored) paths: what `git archive` of HEAD would leave out."""
-    status = git(top, "status", "--porcelain", "--untracked-files=normal")
-    return [line[3:] for line in status.splitlines() if line.strip()]
+    # Not git(): its strip() would eat the leading blank of " M path". -z keeps names with spaces intact.
+    result = subprocess.run(["git", "-C", top, "status", "--porcelain", "-z", "--untracked-files=normal"],
+                            capture_output=True, text=True, check=False)
+    if result.returncode != 0:
+        raise SyncError("git_failed", f"git status: {result.stderr.strip()[-1000:]}")
+    entries, paths = result.stdout.split("\0"), []
+    while entries:
+        entry = entries.pop(0)
+        if len(entry) > 3:
+            paths.append(entry[3:])
+            if entry[0] in "RC" and entries:  # a rename or copy is followed by its source path
+                entries.pop(0)
+    return paths
 
 
 def build_archive(top: str, commit: str, max_bytes: int) -> tuple[str, int, str]:

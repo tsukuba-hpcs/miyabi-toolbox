@@ -129,3 +129,12 @@ exec "$PYTHON_BIN" -B train.py --config "$RUN_DIR/config.yaml" --output "$RUN_DI
 - dry run 的 `code.mutable` 检查报告代码目录只读。
 - SSH 会话被拒时按约定重试，仍失败则返回 `ssh_sessions_full`。
 - 原会话关闭后，新 Agent 能从项目说明、笔记、运行目录和远端账本定位作业、代码与结果；在项目服务模式下不能用原键重试时，按上文处理。
+
+## 验证记录
+
+- 离线：`miyabi-workspace/tests` 的 12 个用例用本机模拟登录节点，覆盖发布与复用、四个并发发布者、在 tar 成员边界截断、目标处来源不明的目录、可写快照、未提交修改、会话被拒后的重试与 `ssh_sessions_full`。另手工构造了改名竞态（检查之后、改名之前出现对方的快照），结果为复用且不留临时目录。
+- Miyabi-G，2026-12-15（JST），demo 仓库 `UnbearableFate/miyabi-workspace-demo`（私有），`P=/work/xg24i002/x10041/miyabi-workspace-demo`，`debug-mig` 1 个实例：
+  - r-001、r-002 用 v1 快照投递，v2 快照在 01:14:14 发布，两作业在 01:14:28 后才开始运行，结果仍为 v1 和 v1 的 commit；r-003 用 v2 快照，结果为 v2。三者 `Exit_status=0`，配置、日志和结果各在自己的运行目录。
+  - 三个发布者并发发布同一 commit：一个发布，两个复用。截断在成员边界的传输返回 `transfer_incomplete`，不留快照或临时文件，重试后正常发布。目标处预置的可写目录返回 `target_conflict`，内容原样保留。
+  - 未提交修改被拒；dry run 的 `code.mutable` 报告只读；同一 `request_key` 再次提交返回同一作业（`idempotent: true`）；`ledger_query` 能按 `client_ref` 和 `labels.code_commit` 找到作业。
+  - 未在真实环境验证：会话被拒（`ssh_sessions_full`）、项目服务模式下跨 receiver 的重试、`notify`。

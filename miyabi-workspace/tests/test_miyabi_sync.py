@@ -141,7 +141,12 @@ class SyncTest(unittest.TestCase):
         (self.repo / "train.py").write_text("print('edited')\n")
         result, _ = self.sync()
         self.assertEqual(result["error"]["code"], "dirty_worktree")
+        self.assertEqual(result["error"]["paths"], ["train.py"])  # " M train.py": the leading blank matters
         self.assertFalse((self.project / "snapshots").exists())
+        self.git("mv", "src/m0.py", "src/renamed file.py")
+        result, _ = self.sync()
+        self.assertEqual(sorted(result["error"]["paths"]), ["src/renamed file.py", "train.py"])
+        self.git("reset", "-q", "--hard")
         self.git("checkout", "--", "train.py")
         (self.repo / "new_module.py").write_text("x = 1\n")  # untracked, not ignored
         result, _ = self.sync()
