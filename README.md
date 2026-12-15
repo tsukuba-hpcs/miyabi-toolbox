@@ -17,15 +17,15 @@ experiment platforms.
 | --- | --- | --- |
 | [miyabi-basic](miyabi-basic/SKILL.md) | Decide where a program runs: light work on login nodes, quick single-node tests on an interactive node held by a subagent, long runs as miyabi-mcp batch jobs | `SKILL.md` only |
 | [miyabi-pbs-cmd](miyabi-pbs-cmd/SKILL.md) | **Deprecated (2026-11-05): use miyabi-mcp.** Kept as background on the `qstat`/`qsub` dialect, and for `context.py`, the guard the templates run inside jobs | `context.py` (host and allocation guard), `qstat_json.py` (jobs and history as JSON), qstat/qsub references |
-| [miyabi-workspace](miyabi-workspace/SKILL.md) | Develop in a local Git repository and run on Miyabi: publish a commit as a read-only snapshot, one run directory per submission, so later edits never change queued jobs | `bin/miyabi-sync` (workstation: publishes `<project>/snapshots/<commit>/` over ssh) |
+| [miyabi-workspace](miyabi-workspace/SKILL.md) | Sync local Git HEAD to a same-named Miyabi worktree, check the commit at job startup and keep outputs in one directory per run | `bin/miyabi-sync` (workstation: manages `<project>/worktrees/<name>/` over SSH) |
 | [miyabi-pbs-shell-template](miyabi-pbs-shell-template/SKILL.md) | Write or fix `.pbs` scripts: single node, `torchrun`, Open MPI workers; modules, Python environments, storage, Accelerate, vLLM | Three templates in `assets/pbs/` and workload references |
 | [miyabi-pbs-goal-wakeup](miyabi-pbs-goal-wakeup/SKILL.md) | **Deprecated (2026-11-05): use miyabi-mcp notifications.** The earlier per-job poller that woke a Codex Goal or a Claude Code session | `job_wakeup.py` |
 | [miyabi-ml-experiment-platform](miyabi-ml-experiment-platform/SKILL.md) | Design, build or audit the platform behind train → evaluate → statistics experiments (late-binding pilot jobs, walltime from measured smoke runs, cost gates, in-place evaluation, retention, streaming statistics) and plan experiments on it | `pbs_time_report.py` (queue wait, run time, used walltime and GPU use from `qstat -H -f`), a pilot job template, references with the measured costs behind each rule |
 
 ## How the skills fit together
 
-0. **Publish the code** when it is developed on a workstation: [workspace](miyabi-workspace/SKILL.md)
-   puts the commit into a read-only snapshot on `/work`; the job runs from it.
+0. **Sync the code** when it is developed on a workstation: [workspace](miyabi-workspace/SKILL.md)
+   checks out HEAD on `/work`. Do not sync or remove that worktree while jobs are queued or running.
 1. **Write the job script** from a template ([shell-template](miyabi-pbs-shell-template/SKILL.md)).
    The templates run the context guard (`miyabi-pbs-cmd/scripts/context.py`)
    first, so login nodes and mismatched architectures are refused before any

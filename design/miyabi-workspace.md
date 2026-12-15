@@ -1,140 +1,214 @@
-# miyabi-workspace：本地开发，Miyabi 跑实验
+# miyabi-workspace：本地工作树与 Miyabi 工作树一一对应
 
-第一版已实现，见 [miyabi-workspace](../miyabi-workspace/SKILL.md)；本文记录设计依据，与实际行为不符时以实现为准并更新本文。`miyabi-workspace` 是 `miyabi-toolbox` 中与 `miyabi-mcp` 并列的独立组件。它只解决一个问题：**让远端作业使用本地 Git 中确定版本的代码，且后续开发不影响已排队的作业。**
+`miyabi-workspace` 是 `miyabi-toolbox` 中与 `miyabi-mcp` 并列的独立组件。它只解决一个问题：**本地每个 Git 工作树在 Miyabi 上有一个同名工作树，作业直接从那里运行。同步成功时，远端 HEAD 等于本次选定的本地 HEAD，暂存区和已跟踪文件干净。** 不保证目录逐文件相同，也不冻结代码。
+
+## 模型与职责
+
+- 本地工作树 A ↔ 远端工作树 `P/worktrees/A`，一一对应。Agent 在本地 A 上开发、提交，执行一次 `miyabi-sync`，远端 A 就检出到同一个 commit。
+- 远端工作树是本地的镜像，不在远端开发。远端只做投递和运行。
+- **以工作树为隔离单位。** `miyabi-sync` 不查 PBS。Agent 从投递起到所有依赖 A 的作业结束前，不同步或删除远端 A；本地可以继续开发。要并行跑另一个版本就新建本地工作树 B。作业启动时核对预期 commit，不符即退出，不替代运行期间的隔离。
+- 一个工作树由一个 agent 管理，同名的同步和删除必须串行。Git 的锁不覆盖整个同步过程；工具只检测部分竞争，不提供跨会话互斥。不同名字可并行。
+- 工作树用完后：本地合并、推送，用 `miyabi-sync --remove` 删除远端 A，再在本地 `git worktree remove`。
 
 ## 组件边界
 
-第一版只交付 `miyabi-workspace/SKILL.md` 和 `miyabi-workspace/bin/miyabi-sync`。Skill 说明如何组合现有工具；CLI 在工作站执行本地 Git 和 SSH 命令，发布快照并返回路径，不投递作业。
+`miyabi-workspace/SKILL.md` 说明工作流。工作站的 `bin/miyabi-sync` 通过 SSH 发送同一组件内的 `lib/remote.py`，不要求在远端安装工具，不投递作业。
 
-- `pi-env-mcp` 提供登录节点上的文件、终端访问和远端 MCP 托管。
-- `miyabi-mcp` 在登录节点管理 PBS 投递、预算、作业账本和通知。它会保存 PBS 脚本，但不会冻结脚本引用的整个代码目录，也不需要反向访问工作站。
-- Agent 将同步结果传给现有 `job_submit`，核查结果并在本地研究笔记中记录依据。可用 mrea，但不依赖它。
+- `pi-env-mcp`：agent 查看登录节点上的文件、运行命令（检查远端工作树、写运行目录）。`miyabi-sync` 自身经 OpenSSH 连接（`git push` 需要 ssh），与 pi-env-mcp 无关。
+- `miyabi-mcp`：在登录节点投递、记账、通知。
+- Agent 把同步结果传给 `job_submit`，在研究笔记中记录 run、commit 和作业。
 
-不新增 MCP Server、后台同步、远端开发分支或第二份作业账本。只使用 CLI 和 SSH 也能发布代码。
-
-[miyabi-mcp DESIGN.md](../miyabi-mcp/DESIGN.md) §11.1 原先写着由 smooth-research 的 skill 配合 pi-env-mcp `upload` 制作快照、PBS 日志放在默认的 `.miyabi-mcp/logs/`，已改为指向本组件；toolbox README 的 skill 表和安装说明已加入本组件。
+不新增 MCP Server、后台同步或第二份作业账本。
 
 ## 一次配置
 
-工作站的 SSH 别名和 pi-env-mcp host 都叫 `miyabi-g`。完成主机信任与 SSH 复用认证（`ssh -fN miyabi-g` 打开主连接）后，按 [miyabi-mcp 的注册说明](../miyabi-mcp/README.md#register-with-an-agent) 托管远端 `miyabi-pbs`。所有 Agent 使用同一远端项目绝对路径 `P`，用 `pbs_context` 核对项目和策略。已有 project proxy 的团队由代理绑定 `P`，不同会话使用不同 recipient（pi-env-mcp 的 `--recipient`，即 miyabi-mcp 的 `receiver_id`）。
+工作站的 SSH 别名为 `miyabi-g`（`--host` 可改），已打开复用的主连接（`ssh -fN miyabi-g`）。miyabi-mcp 按其 README 注册。所有 agent 使用同一个远端项目目录 `P`，用 `pbs_context` 核对。把 `miyabi-workspace/bin/miyabi-sync` 链接到 `PATH`，把 `miyabi-workspace` 链接到各 agent 的 skills 目录。
 
-在工作站把 `miyabi-workspace/bin/miyabi-sync` 链接到 `PATH` 中的目录，并按 [toolbox README](../README.md#install) 的方式把 `miyabi-workspace` 链接到工作站各 Agent 的 skills 目录；README 现有的安装循环面向 Miyabi 上的 Agent。
-
-在研究项目说明中写明 `P`、数据位置和计算环境。在 `/work` 上准备如下布局，不把快照或运行目录注册成单独的 PBS 项目：
+一个研究仓库对应一个 `P`。布局：
 
 ```text
 /work/GROUP/USER/demo/              # P
-├── .miyabi-mcp/                    # 现有项目账本和策略
-├── snapshots/<完整 commit>/        # 只读代码，含 pbs/job.sh 和 .miyabi-snapshot.json
-├── envs/<环境>/                    # 计算环境，G 与 C 各建一份，不随代码传输
+├── .miyabi-mcp/                    # miyabi-mcp 账本和策略
+├── repo.git/                       # 裸仓库，miyabi-sync 首次同步时创建
+├── worktrees/<名字>/               # 每个本地工作树一个，detached HEAD
+├── envs/<环境>/                    # 计算环境，G 与 C 各一份，不在 Git 中
 ├── runs/<run>/                     # 一次投递的参数、日志、产物
-└── datasets/                       # 已有数据，不随代码传输
+└── datasets/                       # 数据，不在 Git 中
 ```
 
-**commit 标识代码，run 标识一次投递。** 同一 commit 跑 100 组参数只发布一次快照，分别创建 100 个运行目录。不同 run 可并行，不能用 commit 代替投递幂等键。
+工作树里不放 `.venv`、数据和作业输出。环境按 [python-env](../miyabi-pbs-shell-template/references/python-env.md) 在目标系统的登录节点由锁文件建立；锁文件变化时新建环境，不原地升级排队作业正在用的环境。
 
-快照只读且不含 `.venv`，作业不能在快照里安装依赖（`uv run` 默认会先同步环境）。按 [python-env](../miyabi-pbs-shell-template/references/python-env.md) 在目标系统的登录节点由锁文件建立 `envs/<环境>/`：venv 不能在 G（aarch64）与 C（x86_64）间共用。环境与快照同理：锁文件变化时新建环境，不原地升级排队作业正在使用的环境。作业用该环境解释器的绝对路径，并在 `labels.env` 记下环境名和锁文件摘要。
+## 对应关系
 
-`snapshots/` 专供本工具发布。采用 experiment-platform `release` 流程的实验使用它自己的实验根目录，不与本工具共用 `snapshots/`。
+- **只有一个名字。** 取 `git rev-parse --show-toplevel` 的 basename，主工作树也一样。创建本地工作树时由使用者保证名字在项目内唯一；同名会指向同一个远端目录。不设别名、不保存映射。`--name` 仅用于 `--remove` 清理已没有本地工作树的目录。
+- **远端引用。** `ref=refs/miyabi/worktrees/<名字>` 是推送目标，不代表已经检出。名字须完整匹配 `[A-Za-z0-9][A-Za-z0-9._-]{0,99}`，且 `git check-ref-format "$ref"` 通过，否则返回 `invalid_name`。删除时也做相同校验。
 
-## 发布代码：拟议 CLI
+## CLI
 
-在本地仓库根目录执行，默认 SSH 别名为 `miyabi-g`：
+在本地工作树内任意目录执行：
 
 ```bash
 P=/work/GROUP/USER/demo
-miyabi-sync --project-dir "$P" HEAD
+miyabi-sync --project-dir "$P"                 # 同步当前工作树
+miyabi-sync --project-dir "$P" --list          # 列出远端工作树
+miyabi-sync --project-dir "$P" --remove        # 删除当前工作树对应的远端工作树
+miyabi-sync --project-dir "$P" --remove --name exp-a  # 清理遗留工作树
 ```
 
-stdout 只输出一个 JSON 对象，供 Agent 直接取值。失败时同样输出 `{"ok": false, "error": {"code": …, "message": …}}` 并以非零退出，说明写到 stderr。成功时例如：
+stdout 只输出一个 JSON 对象；失败时为 `{"ok": false, "error": {"code": …, "message": …}}`，非零退出；说明写到 stderr。同步成功时例如：
 
 ```json
 {
   "ok": true,
   "host": "miyabi-g",
+  "name": "exp-a",
   "commit": "0123456789abcdef0123456789abcdef01234567",
-  "tree": "89abcdef0123456789abcdef0123456789abcdef",
-  "archive_sha256": "…",
-  "snapshot": "/work/GROUP/USER/demo/snapshots/0123456789abcdef0123456789abcdef01234567",
-  "reused": false,
+  "previous": "89abcdef0123456789abcdef0123456789abcdef",
+  "changed": true,
+  "worktree": "/work/GROUP/USER/demo/worktrees/exp-a",
   "dirty": false,
-  "pushed": false
+  "untracked": {"count": 0, "paths": []},
+  "on_remote_branch": false
 }
 ```
 
-`reused` 表示复用了已有快照；`dirty` 只在 `--allow-dirty` 时可能为 true，表示工作树有未随传的修改；`pushed` 表示该 commit 能否从本地已知的远端跟踪分支到达。
+`previous` 是同步前远端工作树的 commit（新建时为 null）；`dirty` 只在 `--allow-dirty` 时可能为 true；`on_remote_branch` 表示该 commit 能否从本地已知的远端跟踪分支（如 GitHub 的 `origin/*`）到达。
 
-1. **确定版本。** 在本地把指定 revision 解析成完整 commit `rev`，后续只用这个值。只发布已提交内容，不上传 `.git`、本地环境或研究库。`rev` 是当前 HEAD 而工作树、暂存区有修改或有未被忽略的未跟踪文件时，默认拒绝，否则 Agent 会以为刚做的修改已在远端运行；`--allow-dirty` 才放行，快照仍只含 commit 内容。发布前建本地 ref `refs/miyabi/published/<rev>`，使该 commit 在 rebase、amend 后不被 gc 回收。`pushed: false` 时提醒推送：否则快照可能是这份代码唯一的副本。
-2. **复用或传输。** 第一个 SSH 会话检查目标：`P/snapshots/$rev` 内有 `.miyabi-snapshot.json`、其中 commit 与 `rev` 一致且整个目录不可写时，直接复用。目标存在但不满足这些条件（来源不明、不完整或可写）时报错，不覆盖。目标不存在时，本地先把 `git archive "$rev"`（在仓库顶层执行：从子目录执行只会打包该子目录）写入临时文件，检查其退出码并计算大小和 sha256；归档超过 256 MiB（`--max-bytes`）时拒绝。再在第二个 SSH 会话中于 `snapshots/` 内建唯一临时目录 `.tmp-<commit 前 12 位>-<登录节点>-<远端 pid>-<时间>`，把归档送入同名的 `.tar` 临时文件，并在同一会话内完成：
-   - 收到的字节数和 sha256 都与本地值一致，才用 `tar` 解包到临时目录，且 `tar` 须退出 0。只看 `tar` 的退出码不够：GNU tar 1.35 实测，流恰好断在文件边界时退出 0，只解出部分文件。先核对再解包，也不依赖 `git archive` 两次输出相同。
-   - 写入 `.miyabi-snapshot.json`（commit、tree、archive_sha256、工具版本、发布时间），然后 `chmod -R a-w`。
-   - 再次确认目标不存在后，用 `mv -T`（即 rename(2)）原子改名为 `snapshots/$rev`。不能用普通 `mv`：目标若已是可写目录，它会把临时目录挪进去并返回 0。`mv -T` 拒绝非空目标；检查与改名之间的窗口最多替换一个空目录，不会覆盖已有内容。
-   - 临时目录必须与目标同在 `snapshots/` 下：同一文件系统内改名才原子；而且去掉写权限后，把目录移到另一父目录还需要该目录自身的写权限（更新 `..`），会以 EACCES 失败。
-3. **并发与失败。** 同一版本并发发布时，改名失败的一方核对并复用先完成的快照，删除自己的临时目录。失败时返回非零，只清理自己的临时目录：它可能已去掉写权限，先 `chmod -R u+w` 再删除。传输中断不能让半份代码成为可复用快照。进程被强行终止时会留下 `.tmp-*`，名字中的登录节点、pid 和时间用于确认发布者已不在运行，之后手动删除。
-4. **远端执行。** 远端逻辑是一段标准库 Python，CLI 把它作为 `python3 -I -B -c` 的参数随 ssh 发送，由登录节点的 `/usr/bin/python3`（3.9，`--remote-python` 可改）执行，远端不需要安装任何东西。
-5. **SSH 会话。** 一次发布最多用两个 SSH 会话，均为 `ssh -T -o BatchMode=yes`，经已打开的主连接。一个主连接同时最多承载 10 个会话（见 miyabi-mcp README）；遇到 `Session open refused` 时像 notifyd 一样重试两次，仍失败则返回 `ssh_sessions_full`。
+`untracked` 列出远端额外文件（包括被忽略的文件），即使本次没有变化也返回。同步保留它们；Agent 投递前须检查，排除会影响导入、配置或执行的文件。
 
-第一版适用于小型、可直接由 Git 导出的源码仓库。依赖 submodule、LFS、导出过滤（`export-ignore`、`export-subst`）或外部软链接的项目需另行核对实际材料。数据与计算环境版本另记，不能仅凭 commit 推断。登录节点只做轻量传输和检查，测试、构建和项目代码遵循 [miyabi-basic](../miyabi-basic/SKILL.md)。
+### 远端路径与归属
 
-## 投递：复用现有 miyabi-mcp
+`P` 为已核对的项目物理绝对路径（`pwd -P`），`R=$P/repo.git`，`W=$P/worktrees/<名字>`。所有 Git 命令使用绝对路径，避免 `git -C` 把相对路径解释到裸仓库内部。`P` 不存在返回 `project_missing`。
 
-Agent 选取项目内唯一的 `run`，例如 `r-001`，通过 pi-env-mcp 在远端用 `mkdir` 新建 `D=$P/runs/$run`，拒绝覆盖。在 `$D` 中写入本次参数 `config.yaml` 和 `run.json`（run、commit、snapshot、环境、request_key、创建时间），随后对这两个文件 `chmod a-w`；`$D` 本身保持可写，供作业写产物。令 `S` 为 CLI 返回的 `snapshot`。
+- 只有同步能初始化 `R`：在同级临时目录 `git init --bare`，写入仓库本地配置 `miyabi.workspace=true` 后改名发布，不覆盖已有目标。不同工作树并发首次同步时，未抢先发布的一方校验并复用已发布的仓库。
+- 只接受带此标记的专用裸仓库。已有 `W` 必须是 `R` 登记在该绝对路径的 detached 工作树，顶层为 `W`，`--git-common-dir` 指向 `R`。`R`、`P/worktrees`、`W` 不允许是符号链接（包括断链）。归属不明返回 `target_conflict`，不接管、不覆盖、不删除，`--force` 也不例外。
 
-**一个 run 只对应一次投递。** 用同一 `request_key` 重试只会返回已有作业。作业实际运行后失败（节点故障、OOM 等）需要重跑时，新建一个 run：新目录、复制 config、新 key，并加 `labels.rerun_of=<原 run>`。不重用原目录，否则 `pbs.log` 和产物会被覆盖。
+### 同步
 
-用 `pbs_queues` 确认资源后，向 `job_submit` 提供实际的 `group`、`queue`、`select`、`walltime` 及以下参数（路径均展开为远端绝对路径）：
+1. **本地确定版本。** 取当前工作树的 HEAD 作为完整 commit，没有提交时返回 `no_commit`。只同步 HEAD，不接受其他 revision。工作树或暂存区有修改、或有未被忽略的未跟踪文件时，返回 `dirty_worktree` 并列出路径：远端只能镜像提交过的内容，否则 agent 会以为刚做的修改已在远端。`--allow-dirty` 放行，远端仍只有 HEAD。同步前建本地引用 `refs/miyabi/synced/<commit>`，使运行记录里的 commit 在 squash 合并、rebase、删除分支后仍能找到。
+2. **检查远端（SSH 会话 1）。** 按上节核对归属，分别读取远端引用和 `W` 的 HEAD。`W` 不存在则稍后新建；存在但暂存区或已跟踪文件有修改则返回 `remote_dirty` 和路径。引用和 HEAD 都已是目标 commit 时直接返回。
+3. **推送（SSH 会话 2）。** `git push --force <host>:<P>/repo.git <commit>:refs/miyabi/worktrees/<名字>`，远端引用已是该 commit 时跳过。`--force`：本地可能 amend 或 rebase，这个引用只属于这一个工作树。Git 负责对象传输和单个引用的原子更新，不再打包快照。断线时引用可能已经更新，重试以远端实际状态为准。ssh 用 `GIT_SSH_COMMAND="ssh -o BatchMode=yes"`。仓库自己的 pre-push hook 照常执行，不绕过。
+4. **检出（SSH 会话 3）。** 再查归属、已跟踪文件和暂存区，确认远端引用仍是目标 commit。
+   - `W` 不存在：若该路径有已失效、未锁定的 detached 登记，先用 `git -C "$R" worktree remove "$W"` 仅清理这一条；然后 `git -C "$R" worktree add --detach "$W" "$commit"`。不做全局 `prune`。
+   - `W` 存在：`git -C "$W" checkout --detach --no-overwrite-ignore "$commit"`。未跟踪文件挡住检出时返回 `checkout_failed` 和 Git 的说明；必须显式保护被忽略的文件，默认 checkout 会覆盖它们。
+   - 返回成功前核对远端引用、HEAD 都等于目标 commit，且暂存区和已跟踪文件干净。发现引用或 HEAD 被并发改动时返回 `concurrent_update`，不自动回滚。
+5. **远端执行。** 远端逻辑是一段标准库 Python，作为 `python3 -I -B -c` 的参数随 ssh 发送，由登录节点的 `/usr/bin/python3`（3.9，`--remote-python` 可改）执行，调用登录节点的 git（RHEL 9.8 自带 2.47.3）。计算节点不需要 git。
+6. **SSH 会话。** 不计重试，一次同步最多三个会话，都经已打开的主连接。一个主连接同时最多承载 10 个会话；`git push` 或辅助程序遇到 `Session open refused` 时重试两次，仍失败返回 `ssh_sessions_full`。
+
+### 列出
+
+`--list` 只读，`worktrees` 数组取远端引用与工作树名字的并集。每项返回 `name`、`worktree`、`local`（本地 Git 是否有同名工作树）、`head`（实际检出的 commit）、`ref`（推送到的 commit）和 `state`。缺失的 commit 为 null。状态只描述版本关系，不表示可安全删除或投递：
+
+| `state` | 含义 |
+| --- | --- |
+| `ready` | HEAD 和引用都存在且相同 |
+| `out_of_sync` | 两者存在但不同 |
+| `missing` | 只有引用，工作树目录不存在 |
+| `unregistered` | 工作树存在，但没有对应的推送引用 |
+
+### 删除
+
+`--remove` 默认取当前工作树名，也可指定 `--name`。先核对归属，再 `git -C "$R" worktree remove "$W"`，成功后才删除对应引用。只处理指定名字，不做全局 `prune`。
+
+- 已跟踪文件有修改，或有未跟踪文件、被忽略的文件时，返回 `remote_dirty` 并列出路径；`--force` 才删除。被忽略的文件也算：`git worktree remove` 会把它们静默删掉，而作业误写进工作树的输出常在被忽略的目录里。
+- 远端工作树不存在时仅清理该路径的失效登记和对应引用（如有），返回 `removed: false`。不创建裸仓库。
+- 不检查作业：仍以它为 `workdir` 的排队作业会失败。
+- 不动本地工作树和本地引用。
+
+在 Miyabi-G（Git 2.47.3）已核对：`-C` 会改变 `worktree add` 相对路径的基准；`--no-overwrite-ignore` 会拒绝覆盖被忽略的文件；目录被手工删除后可用绝对路径 `worktree remove` 单独清理登记。
+
+## 投递：复用 miyabi-mcp
+
+运行目录的规则不变。Agent 选一个项目内唯一的 run 名，如 `r-001`，在远端 `mkdir $P/runs/r-001`（不加 `-p`，已存在即报错），写入参数文件和 `run.json`（run、worktree、commit、环境、request_key、创建时间），对这两个文件 `chmod a-w`；运行目录本身保持可写，供作业写产物。一个 run 只投递一次；作业运行后需要重跑时新建 run，并加 `labels.rerun_of`。
+
+令 `W` 为同步结果的 `worktree`。`job_submit` 的参数：
 
 | 参数 | 值 |
 | --- | --- |
-| `script` | `$S/pbs/job.sh` |
-| `workdir` | `$S` |
-| `env.RUN_DIR` | `$D` |
-| `output` | `$D/pbs.log` |
-| `labels.code_commit` | CLI 返回的完整 `commit` |
+| `script` | `$W/pbs/job.sh` |
+| `workdir` | `$W` |
+| `env.RUN_DIR` | `$P/runs/<run>` |
+| `env.EXPECTED_CODE_COMMIT` | 同步结果的完整 `commit`，与 `run.json` 和 `labels.code_commit` 相同 |
+| `output` | `$RUN_DIR/pbs.log` |
+| `labels.code_commit` | 同步结果的 `commit` |
 | `labels.env` | 环境名和锁文件摘要 |
-| `request_key`、`client_ref` | `$run` |
-| `notify` | 预计超过几分钟的作业必填，见下文 |
+| `request_key`、`client_ref` | run 名 |
+| `notify` | 预计超过几分钟的作业必填 |
 
-PBS 从 `$HOME` 启动。脚本在所有 `#PBS` 行之后切到只读快照，显式从本次运行目录读取参数并写入产物，不向共享快照写缓存或安装依赖。计算节点检查和模块加载照 [miyabi-pbs-shell-template](../miyabi-pbs-shell-template/SKILL.md) 的模板。`XDG_CACHE_HOME`、`TRITON_CACHE_DIR`、`HF_HOME` 等缓存默认落在 `$HOME`（Miyabi 上配额很小），按[存储放置](../miyabi-pbs-shell-template/references/filesystem-network.md)指到 `/work` 或作业本地目录。
+miyabi-mcp 投递的是提交时保存的 PBS 脚本副本，脚本引用的代码却在运行时才读取。若排队期间从 A 同步到 B，就会用 A 的脚本和环境启动 B 的代码，不能把结果归给 B。因此脚本必须在运行任何项目代码前核对版本。
+
+PBS 从 `$HOME` 启动。脚本切到 `W`，从 `.git` 指向的管理目录读取 detached HEAD，不要求计算节点安装 Git。只从运行目录读参数、向运行目录写产物（Python 用 `-B`，缓存指到 `/work` 或作业本地目录）。
 
 ```bash
 set -eu
 cd -- "${PBS_O_WORKDIR:?}"
-# 计算节点检查、模块加载和缓存位置按模板与项目补充
-PYTHON_BIN=/work/GROUP/USER/demo/envs/demo-g/bin/python   # 环境按项目替换
-printf '%s\n' "PBS_JOBID=$PBS_JOBID" "MIYABI_SUBMIT_ID=${MIYABI_SUBMIT_ID:-}" "HOST=$(hostname)" >"${RUN_DIR:?}/job.env"
-exec "$PYTHON_BIN" -B train.py --config "$RUN_DIR/config.yaml" --output "$RUN_DIR"
+gitdir=$(sed -n 's/^gitdir: //p' .git)
+CODE_COMMIT=$(cat "${gitdir:?}/HEAD")
+printf '%s\n' "PBS_JOBID=$PBS_JOBID" "MIYABI_SUBMIT_ID=${MIYABI_SUBMIT_ID:-}" "HOST=$(hostname)" \
+  "EXPECTED_CODE_COMMIT=${EXPECTED_CODE_COMMIT:?}" "CODE_COMMIT=$CODE_COMMIT" >"${RUN_DIR:?}/job.env"
+if [ "$CODE_COMMIT" != "$EXPECTED_CODE_COMMIT" ]; then
+  echo "Workspace changed: expected $EXPECTED_CODE_COMMIT, found $CODE_COMMIT" >&2
+  exit 78
+fi
+export CODE_COMMIT
+PYTHON_BIN=/work/GROUP/USER/demo/envs/demo-g/bin/python
+exec "$PYTHON_BIN" -B train.py --config "$RUN_DIR/config.json" --output "$RUN_DIR"
 ```
 
-先 `dry_run=true` 核对计划、费用与告警，并确认 `code.mutable` 检查报告代码目录只读。预计超过几分钟的作业在 dry run 时就带上 `notify`，因为它计入 `plan_digest`。在授权范围内保持其余参数不变，10 分钟内带返回的 `plan_digest` 和 `dry_run=false` 投递，记录 PBS job ID。带 `notify` 时执行结果中 `next` 给出的命令后结束本轮；Pi 会话按 [miyabi-basic](../miyabi-basic/SKILL.md) 设置 `deliver`。
+工作树或 HEAD 不可读时直接失败；版本不符时保留 `job.env`，退出 78，不运行训练。确认原因后按新 run 重投。启动检查只能发现当时的 HEAD 不符，不能排除与检出重叠、运行中途同步或额外文件的影响。
 
-**超时不代表提交失败**：用原 `request_key` 重试（会返回已提交的作业），或查 `job_list`、`ledger_query(client_ref=$run)`，不重新创建目录或换键重投。项目服务模式下 `request_key` 和 plan 绑定到 receiver：只有原 recipient 的会话能用原键重试，其他会话会得到 `receiver_mismatch`，但仍能用 `job_list`、`ledger_query` 查看账本。新会话接手一次结果不明的提交时，确认不存在该 run 的作业（作业名默认取 `client_ref`）后才新建 run 重投；无法确认时交给用户。
+dry run、`plan_digest`、超时后用原 `request_key` 重试、项目服务模式下的 receiver 规则见 SKILL。
 
-## 结果与接续
+### `code.mutable` 保持 warn
 
-用 `job_get` 看状态、退出码和日志尾。几分钟内结束的作业用 `job_wait` 短等；更长的作业等通知，收到后核查输出并 `notify_ack`。取消时用 `job_cancel` 预览后带摘要及原因确认。通过 pi-env-mcp 查看小报告，或用它的 `download` 或 `scp` 取回指标，大型产物留在远端。核对实际输出，不把正常退出当作研究结论。
+干净的工作树仍然可写。miyabi-mcp 不新增 Git 检查，不改判定逻辑，只调整提示：使用只读快照，或确保作业结束前不更新工作树。SKILL 说明此工作流预期收到该警告；Agent 须确认能遵守上述约束后再投递。
 
-研究笔记保留问题、项目路径、run、commit、job ID、环境、输入版本、证据路径和解释。`$D/run.json` 和 `$D/job.env` 让运行目录在没有笔记时也能说明自己。
+## 结果与记录
 
-清理快照前，用 `ledger_query(labels={"code_commit": rev})` 和 `job_list(labels={"code_commit": rev})` 核对依赖它的排队和运行作业，并核对笔记中计划复用它的实验；单个作业结束不代表快照可以删除。`pushed: false` 的 commit 先推送或保留 `refs/miyabi/published/<rev>`，否则删除快照可能丢掉这份代码。删除前先 `chmod -R u+w`。第一版不自动回收。
+用 `job_get` 看状态、退出码和日志尾；几分钟内的作业用 `job_wait`，更长的等通知。正常退出不等于有结果，核对运行目录里的输出。研究笔记保留问题、`P`、run、工作树名、预期 commit、job ID、环境、证据路径和解释。用 `job.env` 核对启动时的 HEAD 与 `run.json` 一致；若版本不符、缺少核对记录或已知运行中发生过同步，不将结果归给某个 commit。
 
-## 待验收
+合并方式影响记录：squash 或 rebase 合并后，作业跑过的 commit 不在主线历史里。本地的 `refs/miyabi/synced/<commit>` 保留它们；远端 GitHub 只在分支被推送过时才有。不再需要时可删除这些引用：
 
-- A 排队时本地修改代码并发布 B，A 仍读原快照。
-- 两个 Agent 同时发布同一 commit，最终只有一份完整快照；中断传输后重试不复用残缺内容。
-- 传输流恰好断在文件边界（`tar` 退出 0）时不发布。
-- 目标位置已有来源不明的可写目录时报错，临时目录不会被挪进其中。
-- 工作树有修改时默认拒绝；`--allow-dirty` 时结果标 `dirty: true`，快照只含 commit 内容。
-- 同一快照投递两组参数，配置、日志和结果互不覆盖；重跑使用新 run，不覆盖原 run。
-- dry run 的 `code.mutable` 检查报告代码目录只读。
-- SSH 会话被拒时按约定重试，仍失败则返回 `ssh_sessions_full`。
-- 原会话关闭后，新 Agent 能从项目说明、笔记、运行目录和远端账本定位作业、代码与结果；在项目服务模式下不能用原键重试时，按上文处理。
+```bash
+git for-each-ref --format='delete %(refname)' refs/miyabi/synced/ | git update-ref --stdin
+```
+
+## 错误码
+
+| 代码 | 含义 | 处理 |
+| --- | --- | --- |
+| `dirty_worktree` | 本地有未提交的修改（附 `paths`） | 提交；`--allow-dirty` 只同步 HEAD |
+| `no_commit`、`not_a_repository`、`invalid_name` | 本地状态或参数不对 | 按说明修正 |
+| `project_missing` | `P` 不存在 | 建立或改正路径 |
+| `target_conflict` | `repo.git` 或 `worktrees/<名字>` 处有不是本工具建立的东西 | 查看后问用户；不删除、不覆盖 |
+| `remote_dirty` | 远端工作树有修改（删除时也包括未跟踪、被忽略的文件） | 查看；需要的修改带回本地，其余经用户同意后丢弃或用 `--force` |
+| `checkout_failed` | 检出受阻（包括会覆盖被忽略的文件），或 Git 锁被占用 | 核对 Git 提示，保留有用文件后重试 |
+| `concurrent_update` | 操作期间检测到引用或 HEAD 被其他操作改动 | 停止同名并发操作，核对 `--list` 后再同步 |
+| `push_failed` | `git push` 失败（附 git 的输出） | 看说明；网络问题重试 |
+| `ssh_failed`、`ssh_timeout` | 连接失败或超时，远端操作可能仍在进行 | 确认上次操作结束后重试 |
+| `ssh_sessions_full` | 主连接的 10 个会话已占满 | 关闭不再需要的 MCP 客户端后重试 |
+| `remote_git_failed`、`remote_io` | 远端 git 或文件操作失败 | 看说明 |
+
+同步可重试，不保证自动恢复。推送成功但尚未检出时，重跑会重新检查实际 HEAD，跳过已有的推送。检出不是文件系统事务；中断或空间不足可能留下脏文件或不完整目录，按上述检查拒绝覆盖，交由使用者检查。
+
+## 限制
+
+- 只同步 Git 跟踪的内容。submodule 不会在远端工作树中初始化；Git LFS 的 pre-push hook 会尝试向 Miyabi 上传 LFS 对象而失败；两者都不支持。
+- 首次推送传输完整历史，历史中有大文件时会很慢；之后只传新增对象。
+- 数据和计算环境不随代码同步，版本另记。
+- 登录节点只做轻量的 git 操作；测试、构建和项目代码遵循 [miyabi-basic](../miyabi-basic/SKILL.md)。
+
+## 验收场景
+
+- 两个不同名字的工作树可并发首次同步，共用 `P/repo.git`，分别检出到 `P/worktrees/<名字>`，不在裸仓库内部。无变化时不推送；amend、rebase 后再同步，引用、HEAD 和已跟踪文件均正确。
+- 同步不接受 `--name`；`exp.` 等非法名字返回 `invalid_name`。本地有未提交修改时拒绝，`--allow-dirty` 时结果标 `dirty: true`。
+- 远端暂存或已跟踪文件有修改时拒绝同步。未跟踪和被忽略的文件保留并在 JSON 中列出，挡住检出时返回 `checkout_failed`，原文件不变。
+- 外来裸仓库、普通目录、别的仓库的工作树、符号链接均返回 `target_conflict`，即使 `--remove --force` 也不动它们。
+- 推送后断线，`--list` 区分 `missing`、`out_of_sync`；重试可恢复到 `ready`。另测缺引用的 `unregistered` 和 `local: false`。检出前引用被改动，返回 `concurrent_update`。
+- 手工删除远端工作树后可重建，不清理其他登记。`--remove` 遇额外文件拒绝，确认归属后 `--force` 可删除；列表不再显示，本地不受影响。
+- 会话被拒时按约定重试，仍失败返回 `ssh_sessions_full`。
+- Miyabi-G 上：dry run 的 `code.mutable` 为 warn；正常作业的预期和启动 commit 一致，产物正确。另测投递后、启动前切换版本，保留两个 commit，退出 78，不执行训练。作业结束后走通合并、推送、`--remove`、`git worktree remove`。
 
 ## 验证记录
 
-- 离线：`miyabi-workspace/tests` 的 12 个用例用本机模拟登录节点，覆盖发布与复用、四个并发发布者、在 tar 成员边界截断、目标处来源不明的目录、可写快照、未提交修改、会话被拒后的重试与 `ssh_sessions_full`。另手工构造了改名竞态（检查之后、改名之前出现对方的快照），结果为复用且不留临时目录。
-- Miyabi-G，2026-12-15（JST），demo 仓库 `UnbearableFate/miyabi-workspace-demo`（私有），`P=/work/xg24i002/x10041/miyabi-workspace-demo`，`debug-mig` 1 个实例：
-  - r-001、r-002 用 v1 快照投递，v2 快照在 01:14:14 发布，两作业在 01:14:28 后才开始运行，结果仍为 v1 和 v1 的 commit；r-003 用 v2 快照，结果为 v2。三者 `Exit_status=0`，配置、日志和结果各在自己的运行目录。
-  - 三个发布者并发发布同一 commit：一个发布，两个复用。截断在成员边界的传输返回 `transfer_incomplete`，不留快照或临时文件，重试后正常发布。目标处预置的可写目录返回 `target_conflict`，内容原样保留。
-  - 未提交修改被拒；dry run 的 `code.mutable` 报告只读；同一 `request_key` 再次提交返回同一作业（`idempotent: true`）；`ledger_query` 能按 `client_ref` 和 `labels.code_commit` 找到作业。
-  - 未在真实环境验证：会话被拒（`ssh_sessions_full`）、项目服务模式下跨 receiver 的重试、`notify`。
+2026-12-15：离线使用真实 Git 和模拟 SSH 验证同步、故障恢复与删除。Miyabi-G 临时目录验证首次同步、无变化重试、amend、额外文件保护、`out_of_sync` 和删除。用已部署的 miyabi-mcp 对 demo 执行 dry run，`code.mutable` 为 warn；新提示文案由本地测试覆盖。demo 在工作站使用 detached 工作树验证正常运行与切换版本后退出 78。实际 PBS 投递与队列中的版本切换尚未验收。

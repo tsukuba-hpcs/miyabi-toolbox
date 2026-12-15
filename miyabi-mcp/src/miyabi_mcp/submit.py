@@ -385,7 +385,7 @@ def build_plan(settings: Settings, store: Store, args: dict, policy: dict) -> tu
     if writable and recorded:
         checks.add("code.mutable", "warn", "this run is tied to a recorded version, but the code it reads at run "
                    "time can still change: writable " + ", ".join(writable) + ". Run from a read-only snapshot "
-                   "(e.g. git archive into <project>/snapshots/<commit>, chmod -R a-w) and set workdir to it")
+                   "or keep the worktree unchanged from submission until the job finishes")
     elif writable:
         checks.add("code.mutable", "pass", "code is read from writable directories (fine for development): "
                    + ", ".join(writable))

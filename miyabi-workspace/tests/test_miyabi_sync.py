@@ -1,236 +1,228 @@
-"""miyabi-sync against a local "login node": a fake ssh that runs the remote command with sh on this machine.
+"""Run both SSH helper and Git receive-pack locally, with real linked worktrees."""
 
-Covers the design's acceptance items that need no PBS: publication and reuse, concurrent publishers, a transfer
-cut at a tar member boundary (GNU tar exits 0 there), an unknown directory at the target, uncommitted changes,
-refused ssh sessions and an older snapshot staying untouched by a newer publication.
-"""
-
+from concurrent.futures import ThreadPoolExecutor
 import json
 import os
 from pathlib import Path
 import shutil
-import stat
 import subprocess
 import sys
-import tarfile
 import tempfile
 import unittest
-from concurrent.futures import ThreadPoolExecutor
 
-ROOT = Path(__file__).resolve().parents[1]
-CLI = ROOT / "bin" / "miyabi-sync"
-FAKE_SSH = r'''import os, subprocess, sys
-args = sys.argv[1:]
-while args and args[0].startswith("-"):
-    if args.pop(0) == "-o":
-        args.pop(0)
-command = " ".join(args[1:])  # ssh joins the remote words into one command line for the remote shell
-counter = os.environ.get("FAKE_SSH_REFUSALS")
-if counter:
-    with open(counter) as stream:
-        left = int(stream.read() or 0)
-    if left > 0:
-        with open(counter, "w") as stream:
-            stream.write(str(left - 1))
-        sys.stderr.write("mux_client_request_session: session request failed: Session open refused by peer\n")
-        sys.stderr.write("user@login: Permission denied (publickey).\n")
+CLI = Path(__file__).resolve().parents[1] / 'bin' / 'miyabi-sync'
+SSH = r'''import os, sys
+cmd = sys.argv[-1]
+phase = 'push' if cmd.startswith('git-receive-pack') else 'checkout' if "' checkout /" in cmd else 'helper'
+with open(os.environ['LOG'], 'a') as log:
+    print(phase, file=log)
+if phase == os.environ.get('REFUSE'):
+    from pathlib import Path
+    counter = Path(os.environ['LOG'] + '.counter')
+    remaining = int(counter.read_text())
+    if remaining:
+        counter.write_text(str(remaining - 1))
+        sys.stderr.write('mux: Session open refused by peer\n')
         sys.exit(255)
-cut = os.environ.get("FAKE_SSH_TRUNCATE")
-if cut and "publish" in command:
-    data = sys.stdin.buffer.read()[:int(cut)]
-    sys.exit(subprocess.run(["sh", "-c", command], input=data).returncode)
-sys.exit(subprocess.run(["sh", "-c", command]).returncode)
+if phase == 'checkout' and os.environ.get('INTERRUPT'):
+    sys.exit(255)
+if phase == 'checkout' and os.environ.get('RACE'):
+    import subprocess
+    subprocess.run(['git', '-C', os.environ['RACE'], 'update-ref', '-d', 'refs/miyabi/worktrees/demo'], check=True)
+# Local git push sets variables that would not cross a real SSH connection.
+for key in list(os.environ):
+    if key.startswith('GIT_'):
+        del os.environ[key]
+os.execvp('sh', ['sh', '-c', cmd])
 '''
-GIT_ENV = {"GIT_AUTHOR_NAME": "t", "GIT_AUTHOR_EMAIL": "t@example.invalid", "GIT_COMMITTER_NAME": "t",
-           "GIT_COMMITTER_EMAIL": "t@example.invalid", "GIT_CONFIG_NOSYSTEM": "1"}
-
-
-def make_writable(path):
-    for root, dirs, files in os.walk(path):
-        os.chmod(root, 0o755)
-        for name in files:
-            full = os.path.join(root, name)
-            if not os.path.islink(full):
-                os.chmod(full, 0o644)
 
 
 class SyncTest(unittest.TestCase):
     def setUp(self):
-        self.tmp = Path(tempfile.mkdtemp(prefix="miyabi-sync-test-"))
-        self.addCleanup(lambda: (make_writable(self.tmp), shutil.rmtree(self.tmp)))
-        self.repo = self.tmp / "repo"
-        self.project = self.tmp / "work" / "demo"
-        self.project.mkdir(parents=True)
-        (self.tmp / "ssh.py").write_text(FAKE_SSH)
-        self.env = {**os.environ, **GIT_ENV, "HOME": str(self.tmp), "MIYABI_SYNC_RETRY_S": "0,0",
-                    "MIYABI_SYNC_SSH": f"{sys.executable} {self.tmp / 'ssh.py'}"}
-        self.git("init", "-q", "-b", "main", str(self.repo), cwd=self.tmp)
-        (self.repo / "pbs").mkdir()
-        (self.repo / "pbs" / "job.sh").write_text("#!/bin/bash\necho job\n")
-        os.chmod(self.repo / "pbs" / "job.sh", 0o755)
-        (self.repo / "src").mkdir()
-        for i in range(3):
-            (self.repo / "src" / f"m{i}.py").write_text(f"VALUE = {i}\n" + "# padding\n" * 200)
-        (self.repo / "train.py").write_text("print('v1')\n")
-        self.commit("v1")
+        tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(tmp.cleanup)
+        self.root = Path(tmp.name)
+        self.local = self.root / 'demo'
+        self.project = self.root / 'work'
+        self.project.mkdir()
+        self.repo = self.project / 'repo.git'
+        self.tree = self.project / 'worktrees' / 'demo'
+        self.log = self.root / 'log'
+        ssh = self.root / 'ssh.py'
+        ssh.write_text(SSH)
+        self.env = dict(os.environ, HOME=str(self.root), GIT_CONFIG_NOSYSTEM='1', GIT_AUTHOR_NAME='Test',
+                        GIT_AUTHOR_EMAIL='test@example.org', GIT_COMMITTER_NAME='Test', GIT_COMMITTER_EMAIL='test@example.org',
+                        MIYABI_SYNC_SSH=f'{sys.executable} {ssh}', MIYABI_SYNC_RETRY_S='0,0', LOG=str(self.log))
+        self.git('init', '-q', '-b', 'main', self.local, cwd=self.root)
+        (self.local / '.gitignore').write_text('cache/\n*.log\n')
+        self.first = self.commit('one')
 
     def git(self, *args, cwd=None):
-        return subprocess.run(["git", *args], cwd=cwd or self.repo, env=self.env, check=True,
-                              capture_output=True, text=True).stdout.strip()
+        return subprocess.run(['git', *args], cwd=cwd or self.local, env=self.env, capture_output=True,
+                              text=True, check=True).stdout.strip()
 
-    def commit(self, message):
-        self.git("add", "-A")
-        self.git("commit", "-q", "-m", message)
-        return self.git("rev-parse", "HEAD")
+    def commit(self, value, *flags):
+        (self.local / 'file').write_text(value)
+        self.git('add', '-A')
+        self.git('commit', '-qm', value, *flags)
+        return self.git('rev-parse', 'HEAD')
 
-    def sync(self, *args, env=None, cwd=None):
-        process = subprocess.run([sys.executable, str(CLI), "--project-dir", str(self.project),
-                                  "--remote-python", sys.executable, *args], cwd=cwd or self.repo,
-                                 env={**self.env, **(env or {})}, capture_output=True, text=True, timeout=120)
-        lines = process.stdout.strip().splitlines()
-        self.assertEqual(len(lines), 1, f"stdout must be one JSON object: {process.stdout!r} {process.stderr}")
-        result = json.loads(lines[0])
-        self.assertEqual(process.returncode == 0, result["ok"], process.stderr)
-        return result, process.stderr
+    def sync(self, *args, cwd=None, error=None, **env):
+        p = subprocess.run([sys.executable, CLI, '--project-dir', self.project, '--remote-python', sys.executable,
+                            *args], cwd=cwd or self.local, env={**self.env, **env}, capture_output=True, text=True, timeout=30)
+        self.assertEqual(len(p.stdout.splitlines()), 1, p.stderr)
+        data = json.loads(p.stdout)
+        self.assertEqual(p.returncode == 0, data['ok'], p.stderr)
+        self.assertEqual(data.get('error', {}).get('code'), error, p.stderr)
+        return data.get('error', data)
 
-    def leftovers(self):
-        return sorted(p.name for p in (self.project / "snapshots").glob(".tmp-*"))
+    def test_sync_and_rewrite(self):
+        self.project = self.root / "test ' project"
+        self.project.mkdir()
+        sub = self.local / 'sub'
+        sub.mkdir()
+        result = self.sync(cwd=sub)
+        tree = self.project / 'worktrees' / 'demo'
+        self.assertEqual(result['worktree'], str(tree))
+        self.assertIsNone(result['previous'])
+        self.assertTrue(result['changed'])
+        self.assertFalse(result['on_remote_branch'])
+        self.assertEqual(self.git('rev-parse', 'refs/miyabi/synced/' + self.first), self.first)
+        self.git('update-ref', 'refs/remotes/origin/main', 'HEAD')
+        self.log.write_text('')
+        again = self.sync()
+        self.assertFalse(again['changed'])
+        self.assertTrue(again['on_remote_branch'])
+        self.assertEqual(self.log.read_text(), 'helper\n')
+        second = self.commit('two', '--amend')
+        self.assertEqual(self.sync()['previous'], self.first)
+        self.assertEqual(self.git('rev-parse', 'HEAD', cwd=tree), second)
+        self.assertEqual((tree / 'file').read_text(), 'two')
+        self.assertEqual(self.git('status', '--porcelain', cwd=tree), '')
 
-    def test_publish_then_reuse(self):
-        head = self.git("rev-parse", "HEAD")
-        result, _ = self.sync()
-        snapshot = self.project / "snapshots" / head
-        self.assertEqual(result["snapshot"], str(snapshot))
-        self.assertEqual((result["commit"], result["tree"]), (head, self.git("rev-parse", "HEAD^{tree}")))
-        self.assertEqual((result["reused"], result["dirty"], result["pushed"]), (False, False, False))
-        self.assertEqual((snapshot / "train.py").read_text(), "print('v1')\n")
-        self.assertTrue(os.access(snapshot / "pbs" / "job.sh", os.X_OK))
-        manifest = json.loads((snapshot / ".miyabi-snapshot.json").read_text())
-        self.assertEqual((manifest["tool"], manifest["commit"], manifest["archive_sha256"]),
-                         ("miyabi-sync", head, result["archive_sha256"]))
-        for root, dirs, files in os.walk(snapshot):
-            for path in [root] + [os.path.join(root, n) for n in files]:
-                self.assertFalse(os.lstat(path).st_mode & 0o222, f"{path} is writable")
-        self.assertFalse((snapshot / ".git").exists())
-        self.assertEqual(self.git("rev-parse", f"refs/miyabi/published/{head}"), head)
-        self.assertEqual(self.leftovers(), [])
-        again, _ = self.sync()
-        self.assertEqual((again["reused"], again["archive_sha256"]), (True, result["archive_sha256"]))
+    def test_parallel_first_sync_and_cleanup(self):
+        other = self.root / 'other'
+        self.git('worktree', 'add', '--detach', other)
+        self.commit('two')
+        with ThreadPoolExecutor(2) as pool:
+            results = list(pool.map(lambda p: self.sync(cwd=p), [other, self.local]))
+        self.assertEqual([(Path(r['worktree']) / 'file').read_text() for r in results], ['one', 'two'])
+        self.git('worktree', 'remove', other)
+        items = self.sync('--list')['worktrees']
+        self.assertEqual([(r['name'], r['local'], r['state']) for r in items],
+                         [('demo', True, 'ready'), ('other', False, 'ready')])
+        shutil.rmtree(self.tree)
+        shutil.rmtree(self.tree.parent / 'other')
+        self.sync()
+        self.assertIn(str(self.tree.parent / 'other'), self.git('worktree', 'list', cwd=self.repo))
+        self.assertFalse(self.sync('--remove', '--name', 'other')['removed'])
+        self.assertTrue(self.sync('--remove')['removed'])
+        self.assertEqual(self.sync('--list')['worktrees'], [])
+        self.assertTrue((self.local / 'file').exists())
 
-    def test_newer_commit_leaves_older_snapshot_alone(self):
-        first, _ = self.sync()
-        (self.repo / "train.py").write_text("print('v2')\n")
-        self.commit("v2")
-        second, _ = self.sync()
-        self.assertNotEqual(first["snapshot"], second["snapshot"])
-        self.assertEqual((Path(first["snapshot"]) / "train.py").read_text(), "print('v1')\n")
-        self.assertEqual((Path(second["snapshot"]) / "train.py").read_text(), "print('v2')\n")
+    def test_arguments_and_local_state(self):
+        for args in [('HEAD',), ('--name', 'alt'), ('--force',), ('--list', '--allow-dirty'), ('--project-dir', 'rel')]:
+            self.sync(*args, error='invalid_arguments')
+        for name in ['exp.', 'a.lock', 'a..b', '../x', 'a' * 101, '']:
+            self.sync('--remove', '--name', name, error='invalid_name')
+        self.sync(cwd=self.root, error='not_a_repository')
+        self.git('init', self.root / 'empty')
+        self.sync(cwd=self.root / 'empty', error='no_commit')
+        self.sync('--project-dir', self.root / 'absent', error='project_missing')
+        self.assertEqual(self.sync('--list')['worktrees'], [])
+        self.assertFalse(self.sync('--remove')['removed'])
+        (self.local / 'file').write_text('modified')
+        (self.local / 'new file').touch()
+        self.assertEqual(self.sync(error='dirty_worktree')['paths'], ['file', 'new file'])
+        self.assertFalse(self.repo.exists())
+        self.assertTrue(self.sync('--allow-dirty')['dirty'])
+        self.assertEqual((self.tree / 'file').read_text(), 'one')
+        self.assertFalse((self.tree / 'new file').exists())
 
-    def test_older_revision_and_subdirectory(self):
-        old = self.git("rev-parse", "HEAD")
-        (self.repo / "train.py").write_text("print('v2')\n")
-        self.commit("v2")
-        (self.repo / "train.py").write_text("uncommitted\n")  # irrelevant to an older revision
-        result, _ = self.sync(old, cwd=self.repo / "src")
-        self.assertEqual((result["commit"], result["dirty"]), (old, False))
-        snapshot = Path(result["snapshot"])
-        self.assertTrue((snapshot / "pbs" / "job.sh").is_file(), "the whole tree, not only src/")
-        self.assertEqual((snapshot / "train.py").read_text(), "print('v1')\n")
+    def test_remote_dirty(self):
+        self.sync()
+        (self.tree / 'file').write_text('keep')
+        self.sync(error='remote_dirty')
+        self.git('add', 'file', cwd=self.tree)
+        self.commit('two')
+        self.assertEqual(self.sync(error='remote_dirty')['paths'], ['file'])
+        self.assertEqual((self.tree / 'file').read_text(), 'keep')
+        self.sync('--remove', error='remote_dirty')
+        self.sync('--remove', '--force')
+        self.assertFalse(self.tree.exists())
 
-    def test_dirty_worktree_is_refused_unless_allowed(self):
-        (self.repo / "train.py").write_text("print('edited')\n")
-        result, _ = self.sync()
-        self.assertEqual(result["error"]["code"], "dirty_worktree")
-        self.assertEqual(result["error"]["paths"], ["train.py"])  # " M train.py": the leading blank matters
-        self.assertFalse((self.project / "snapshots").exists())
-        self.git("mv", "src/m0.py", "src/renamed file.py")
-        result, _ = self.sync()
-        self.assertEqual(sorted(result["error"]["paths"]), ["src/renamed file.py", "train.py"])
-        self.git("reset", "-q", "--hard")
-        self.git("checkout", "--", "train.py")
-        (self.repo / "new_module.py").write_text("x = 1\n")  # untracked, not ignored
-        result, _ = self.sync()
-        self.assertEqual(result["error"]["code"], "dirty_worktree")
-        self.assertIn("new_module.py", result["error"]["paths"])
-        result, stderr = self.sync("--allow-dirty")
-        self.assertTrue(result["dirty"])
-        self.assertIn("WITHOUT", stderr)
-        self.assertFalse((Path(result["snapshot"]) / "new_module.py").exists())
+    def test_ignored_and_untracked(self):
+        self.sync()
+        (self.tree / 'cache').mkdir()
+        (self.tree / 'cache' / 'result').write_text('keep')
+        (self.tree / 'extra').touch()
+        self.assertEqual(sorted(self.sync()['untracked']['paths']), ['cache/result', 'extra'])
+        self.commit('two')
+        self.assertEqual(self.sync()['untracked']['count'], 2)
+        for path in ['extra', 'cache/result']:
+            p = self.local / path
+            p.parent.mkdir(exist_ok=True)
+            p.write_text('tracked')
+            self.git('add', '-f', path)
+            self.commit('three')
+            self.sync(error='checkout_failed')
+            self.assertNotEqual((self.tree / path).read_text(), 'tracked')
+            self.git('reset', '--hard', 'HEAD^')
+            (self.local / path).unlink(missing_ok=True)
+        (self.tree / 'extra').unlink()
+        self.assertEqual(self.sync('--remove', error='remote_dirty')['paths'], ['cache/result'])
+        self.sync('--remove', '--force')
 
-    def test_pushed_follows_remote_tracking_branches(self):
-        self.git("update-ref", "refs/remotes/origin/main", "HEAD")
-        result, stderr = self.sync()
-        self.assertTrue(result["pushed"])
-        self.assertNotIn("no remote-tracking branch", stderr)
+    def test_ownership(self):
+        def conflict():
+            self.sync(error='target_conflict')
+            self.sync('--remove', '--force', error='target_conflict')
+        for target in [self.repo, self.tree.parent, self.tree]:
+            target.parent.mkdir(exist_ok=True)
+            target.symlink_to(self.root / 'missing')
+            conflict()
+            target.unlink()
+        self.git('init', '--bare', self.repo)
+        conflict()
+        shutil.rmtree(self.repo)
+        self.tree.mkdir()
+        conflict()
+        self.tree.rmdir()
+        self.git('worktree', 'add', '--detach', self.tree)
+        conflict()
+        self.git('worktree', 'remove', self.tree)
+        self.sync()
+        self.git('switch', '-c', 'foreign', cwd=self.tree)
+        conflict()
+        self.assertTrue((self.tree / 'file').exists())
 
-    def test_unknown_directory_at_target_is_not_touched(self):
-        head = self.git("rev-parse", "HEAD")
-        target = self.project / "snapshots" / head
-        target.mkdir(parents=True)
-        (target / "notes.txt").write_text("someone else's\n")
-        result, _ = self.sync()
-        self.assertEqual(result["error"]["code"], "target_conflict")
-        self.assertEqual(sorted(p.name for p in target.iterdir()), ["notes.txt"])
-        self.assertEqual(self.leftovers(), [])
+    def test_interrupted_push_and_checkout(self):
+        for state in ['missing', 'out_of_sync']:
+            self.sync(INTERRUPT='1', error='ssh_failed')
+            self.assertEqual(self.sync('--list')['worktrees'][0]['state'], state)
+            self.log.write_text('')
+            self.sync()
+            self.assertNotIn('push', self.log.read_text())
+            self.assertEqual(self.sync('--list')['worktrees'][0]['state'], 'ready')
+            self.commit(state)
+        self.sync(RACE=str(self.repo), error='concurrent_update')
+        self.assertEqual(self.sync('--list')['worktrees'][0]['state'], 'unregistered')
+        self.sync()
 
-    def test_empty_or_foreign_snapshot_is_a_conflict(self):
-        head = self.git("rev-parse", "HEAD")
-        (self.project / "snapshots" / head).mkdir(parents=True)
-        self.assertEqual(self.sync()[0]["error"]["code"], "target_conflict")
-
-    def test_writable_snapshot_is_a_conflict(self):
-        result, _ = self.sync()
-        snapshot = Path(result["snapshot"])
-        os.chmod(snapshot / "src", 0o755)
-        result, _ = self.sync()
-        self.assertEqual(result["error"]["code"], "target_conflict")
-        self.assertIn("writable", result["error"]["message"])
-
-    def test_truncated_at_member_boundary_is_not_published(self):
-        head = self.git("rev-parse", "HEAD")
-        archive = self.tmp / "a.tar"
-        with open(archive, "wb") as stream:
-            subprocess.run(["git", "archive", "--format=tar", head], cwd=self.repo, stdout=stream, check=True)
-        with tarfile.open(archive) as tar:
-            cut = tar.getmembers()[-1].offset  # the stream ends right before the last member's header
-        probe = self.tmp / "probe"
-        probe.mkdir()
-        subprocess.run(["sh", "-c", f"head -c {cut} {archive} | tar -x -C {probe}"], check=True)  # tar says 0
-        result, _ = self.sync(env={"FAKE_SSH_TRUNCATE": str(cut)})
-        self.assertEqual(result["error"]["code"], "transfer_incomplete")
-        self.assertFalse((self.project / "snapshots" / head).exists())
-        self.assertEqual(self.leftovers(), [])
-        self.assertEqual([p.name for p in (self.project / "snapshots").iterdir()], [])
-        retry, _ = self.sync()
-        self.assertFalse(retry["reused"])
-
-    def test_concurrent_publishers_leave_one_snapshot(self):
-        with ThreadPoolExecutor(4) as pool:
-            results = [r for r, _ in pool.map(lambda _: self.sync(), range(4))]
-        self.assertTrue(all(r["ok"] for r in results), results)
-        self.assertEqual(sorted(r["reused"] for r in results), [False, True, True, True])
-        self.assertEqual(len({r["snapshot"] for r in results}), 1)
-        self.assertEqual([p.name for p in (self.project / "snapshots").iterdir()], [results[0]["commit"]])
-
-    def test_refused_sessions_are_retried_then_reported(self):
-        counter = self.tmp / "refusals"
-        counter.write_text("2")
-        result, _ = self.sync(env={"FAKE_SSH_REFUSALS": str(counter)})
-        self.assertTrue(result["ok"])
-        (self.repo / "train.py").write_text("print('v2')\n")
-        self.commit("v2")
-        counter.write_text("3")
-        result, _ = self.sync(env={"FAKE_SSH_REFUSALS": str(counter)})
-        self.assertEqual(result["error"]["code"], "ssh_sessions_full")
-
-    def test_missing_project_and_bad_revision(self):
-        result, _ = self.sync("no-such-rev")
-        self.assertEqual(result["error"]["code"], "unknown_revision")
-        process = subprocess.run([sys.executable, str(CLI), "--project-dir", str(self.tmp / "absent"),
-                                  "--remote-python", sys.executable], cwd=self.repo, env=self.env,
-                                 capture_output=True, text=True, timeout=60)
-        self.assertEqual(json.loads(process.stdout)["error"]["code"], "project_missing")
+    def test_retries_and_hook(self):
+        counter = self.root / 'log.counter'
+        for phase in ['helper', 'push']:
+            counter.write_text('3')
+            self.sync(REFUSE=phase, error='ssh_sessions_full')
+            counter.write_text('2')
+            self.sync(REFUSE=phase)
+            self.assertEqual(counter.read_text(), '0')
+            self.commit(phase)
+        hook = self.local / '.git/hooks/pre-push'
+        hook.write_text('#!/bin/sh\necho blocked >&2\nexit 1\n')
+        hook.chmod(0o755)
+        self.assertIn('blocked', self.sync(error='push_failed')['message'])
 
 
-if __name__ == "__main__":
+if __name__ == '__main__':
     unittest.main()

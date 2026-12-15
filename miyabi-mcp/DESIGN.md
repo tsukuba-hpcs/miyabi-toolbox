@@ -598,7 +598,7 @@ miyabi-mcp/
 - **依赖**：`depend` 允许，但会提醒（`afterok` 链曾经断过，建议改用通知的作业组）。交互分配走 `interactive_plan` + PTY 内的 `interactive-start`，不接受脚本、数组、依赖或批处理输出参数。
 - **重复**（`request_key`）：键已经提交过作业时，dry-run 给 warn 并写明作业号，不再判断实时上限（commit 不会提交）；commit 直接返回原作业，计划过期也一样。只是 warn 而不是 fail：用同一个键重试是查明中断的 commit 做了什么的安全办法，fail 会诱使 agent 换新键，提交出第二个作业。结果不确定的键也给 warn：commit 先对账，找不到作业时要 `resubmit: true`。键的作业已加入通知分组并使它封口时，dry-run 里 notify 的 fail 同样降为 warn（commit 返回原作业，不再加入）。（"有同名、同标签的活动作业时报警"尚未实现。）
 - **代码可变性**：PBS 只在提交时复制脚本，脚本引用的代码要到运行时才读。
-  - 这次运行声明了要绑定到一个版本（带 `client_ref` 或 `labels.code_commit`），而 `workdir` 或脚本所在目录仍可写时，给出 warn，并说明补救办法：从只读快照运行（例如 `git archive` 到 `<project>/snapshots/<commit>` 后 `chmod -R a-w`），把 `workdir` 设为它。
+  - 这次运行声明了要绑定到一个版本（带 `client_ref` 或 `labels.code_commit`），而 `workdir` 或脚本所在目录仍可写时，给出 warn，并说明补救办法：从只读快照运行，或从提交起到作业结束保持工作树不变。
   - 没有这种声明时（开发中的运行），只在 pass 里注明代码目录可写，避免每次都报警。
   - `labels.code_commit` 记入台账，供导出和审计使用。
 - **默认作业名**：不传 `name` 时，用 `client_ref`（如 attempt id），否则用脚本文件名。
@@ -888,13 +888,13 @@ open ─封口─▶ sealed ─条件满足或超时─▶ fired ─投递─▶
 | miyabi-mcp | PBS 语义：平面判定、提交（项目组、队列、walltime、上限）、查询（含 `-H -f`）、取消、等待与通知、用量、PBS 状态 → `execution_state`/`outcome` 的映射、作业台账 | 研究记录、文件传输、任意执行 |
 | smooth-research | 研究语义：RunSpec、attempt、绑定、观测排序与去重、结果、证据 | 调度、SSH、轮询 |
 
-代码快照由 [miyabi-workspace](../miyabi-workspace/SKILL.md) 的 `miyabi-sync` 在工作站完成（设计见 [design/miyabi-workspace.md](../design/miyabi-workspace.md)）。miyabi-mcp 在这里只负责在提交检查中提示可写的代码目录（8.3）。
+代码同步由 [miyabi-workspace](../miyabi-workspace/SKILL.md) 的 `miyabi-sync` 在工作站完成（设计见 [design/miyabi-workspace.md](../design/miyabi-workspace.md)）。miyabi-mcp 在这里只负责在提交检查中提示可写的代码目录（8.3）。
 
-1. 本地把 `git archive <commit>` 写入临时文件并计算 sha256；
-2. 经 ssh 传到项目目录的 `snapshots/` 下，核对大小和 sha256 后解包到临时目录，写入 `.miyabi-snapshot.json`，去掉写权限，再用 rename(2) 原子改名为只读的 `snapshots/<commit>/`；
-3. 每次投递新建 `runs/<run>/`，作业从快照运行（`workdir` 为快照），参数和输出都在运行目录，`request_key` 与 `client_ref` 取 run 名。
+1. 将本地 HEAD 推送到项目专用的 `repo.git`，检出到同名 `worktrees/<name>/`，作为 `workdir`；
+2. 每次投递新建 `runs/<run>/`，存放参数和输出，`request_key` 与 `client_ref` 取 run 名；
+3. 脚本启动时核对 `EXPECTED_CODE_COMMIT` 与工作树 HEAD。Agent 保证从投递到结束不更新或删除工作树。
 
-快照、运行输出和 `.miyabi-mcp/` 台账都在项目目录（7.1）下，也都在 /work 上。仍有效的约定：
+工作树、运行输出和 `.miyabi-mcp/` 台账都在项目目录（7.1）下，也都在 /work 上。仍有效的约定：
 
 - 一个研究项目对应一个远端项目目录，不共用。因为 `request_key` 只在项目内唯一，共用会撞键。
 - `.miyabi-mcp/` 由 miyabi-mcp 管理，agent 不直接修改。
@@ -950,7 +950,7 @@ open ─封口─▶ sealed ─条件满足或超时─▶ fired ─投递─▶
    - smooth-research 一侧转述的用户授权上限：`debug-mig`、`select=1`、walltime 10 分钟、最多 6 个作业、合计不超过 0.5 node·h；日志用 `-o` 指到 `/work/<group>/<user>/tmp/` 下的新目录。
    - 第一个 MIG 作业里运行 `nvidia-smi -L`，用来确定 11.2 中的 `hardware` 字符串（后来改为不写规格，见 11.2）。
    - 查询时 debug-mig 占用 12%，debug-g 占用 94%。
-3. **代码。** 从只读快照运行（11.1），提交时检查可写目录（8.3）。
+3. **代码。** 从投递到结束保持工作树不变（11.1），提交时检查可写目录（8.3）。
 
 ## 12. 可选：任务打包与预先占位排队（pilot pool，v0.3）
 

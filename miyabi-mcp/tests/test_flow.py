@@ -130,6 +130,7 @@ class NamingAndCodeTests(FakePbsCase):
         warned = status(client_ref="ATT-1")
         self.assertEqual(warned["status"], "warn")
         self.assertIn("read-only snapshot", warned["detail"])
+        self.assertIn("keep the worktree unchanged from submission until the job finishes", warned["detail"])
         snapshot = self.project / "snapshots" / "abc"
         snapshot.mkdir(parents=True)
         (snapshot / "job.pbs").write_text(self.script.read_text())
