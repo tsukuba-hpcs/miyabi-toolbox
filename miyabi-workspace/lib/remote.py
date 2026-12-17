@@ -14,7 +14,8 @@ operation, project, *args = sys.argv[1:]
 force = operation == 'remove' and '--force' in args
 root = Path(project)
 repo = root / 'repo.git'
-trees = root / 'worktrees'
+trees = root.parent / (root.name + '-worktrees')
+legacy = root / 'worktrees'
 
 
 def fail(code, message, **details):
@@ -69,7 +70,7 @@ def registrations():
             continue
         fields = dict(item.partition(' ')[::2] for item in record.split('\0'))
         path = Path(fields['worktree'])
-        if path.parent == trees:
+        if path.parent in (trees, legacy):
             require(path.name not in records, path)
             records[path.name] = fields
     return records
@@ -88,8 +89,13 @@ def refs():
 def inspect(name, records, pushed):
     require(re.fullmatch(r'[A-Za-z0-9][A-Za-z0-9._-]{0,99}', name), name)
     git(repo, 'check-ref-format', PREFIX + name, code='target_conflict')
-    path = trees / name
     record = records.get(name)
+    path = trees / name
+    if record and Path(record['worktree']).parent == legacy:
+        if operation != 'list':
+            fail('legacy_worktree', f'After all dependent jobs finish, move {legacy / name} to {path} with git worktree move')
+        directory(legacy)
+        path = legacy / name
     head = None
     if directory(path):
         require(record and 'detached' in record and not (path / '.git').is_symlink(), path)
@@ -98,7 +104,7 @@ def inspect(name, records, pushed):
         head = record.get('HEAD')
         require(head and info == f'{path}\n{repo}\n{head}', path)
     ref = pushed.get(name)
-    state = ('missing' if not head else 'unregistered' if not ref else
+    state = ('legacy' if path.parent == legacy else 'missing' if not head else 'unregistered' if not ref else
              'ready' if head == ref else 'out_of_sync')
     return dict(name=name, worktree=str(path), head=head, ref=ref, state=state)
 
@@ -152,11 +158,10 @@ def update(name, commit=None, previous=None):
 def main():
     if not root.is_absolute() or not root.is_dir():
         fail('project_missing', 'Missing project directory: ' + project)
-    require(root.resolve() == root, root)
+    require(root.name and root.resolve() == root, root)
     directory(trees)
     if not directory(repo):
         if operation == 'list':
-            require(not trees.exists() or not any(trees.iterdir()), trees)
             return dict(worktrees=[])
         path = trees / args[0]
         require(not directory(path), path)
@@ -168,9 +173,8 @@ def main():
     validate_repo()
     if operation == 'list':
         records, pushed = registrations(), refs()
-        names = set(pushed)
-        if trees.exists():
-            names.update(p.name for p in trees.iterdir())
+        # The sibling directory may also hold worktrees from the project's main clone.
+        names = pushed.keys() | records.keys()
         return dict(worktrees=[inspect(name, records, pushed) for name in sorted(names)])
     return update(*args)
 

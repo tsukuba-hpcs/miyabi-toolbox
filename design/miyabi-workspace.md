@@ -4,7 +4,7 @@
 
 ## 模型与职责
 
-- 本地工作树 A ↔ 远端工作树 `P/worktrees/A`，一一对应。Agent 在本地 A 上开发、提交，执行一次 `miyabi-sync`，远端 A 就检出到同一个 commit。
+- 本地工作树 A ↔ 远端工作树 `${P}-worktrees/A`，一一对应。Agent 在本地 A 上开发、提交，执行一次 `miyabi-sync`，远端 A 就检出到同一个 commit。
 - 远端工作树是本地的镜像，不在远端开发。远端只做投递和运行。
 - **以工作树为隔离单位。** `miyabi-sync` 不查 PBS。Agent 从投递起到所有依赖 A 的作业结束前，不同步或删除远端 A；本地可以继续开发。要并行跑另一个版本就新建本地工作树 B。作业启动时核对预期 commit，不符即退出，不替代运行期间的隔离。
 - 一个工作树由一个 agent 管理，同名的同步和删除必须串行。Git 的锁不覆盖整个同步过程；工具只检测部分竞争，不提供跨会话互斥。不同名字可并行。
@@ -30,10 +30,10 @@
 /work/GROUP/USER/demo/              # P
 ├── .miyabi-mcp/                    # miyabi-mcp 账本和策略
 ├── repo.git/                       # 裸仓库，miyabi-sync 首次同步时创建
-├── worktrees/<名字>/               # 每个本地工作树一个，detached HEAD
 ├── envs/<环境>/                    # 计算环境，G 与 C 各一份，不在 Git 中
 ├── runs/<run>/                     # 一次投递的参数、日志、产物
 └── datasets/                       # 数据，不在 Git 中
+/work/GROUP/USER/demo-worktrees/<名字>/  # 与 P 同级，detached HEAD
 ```
 
 工作树里不放 `.venv`、数据和作业输出。环境按 [python-env](../miyabi-pbs-shell-template/references/python-env.md) 在目标系统的登录节点由锁文件建立；锁文件变化时新建环境，不原地升级排队作业正在用的环境。
@@ -65,7 +65,7 @@ stdout 只输出一个 JSON 对象；失败时为 `{"ok": false, "error": {"code
   "commit": "0123456789abcdef0123456789abcdef01234567",
   "previous": "89abcdef0123456789abcdef0123456789abcdef",
   "changed": true,
-  "worktree": "/work/GROUP/USER/demo/worktrees/exp-a",
+  "worktree": "/work/GROUP/USER/demo-worktrees/exp-a",
   "dirty": false,
   "untracked": {"count": 0, "paths": []},
   "on_remote_branch": false
@@ -78,10 +78,10 @@ stdout 只输出一个 JSON 对象；失败时为 `{"ok": false, "error": {"code
 
 ### 远端路径与归属
 
-`P` 为已核对的项目物理绝对路径（`pwd -P`），`R=$P/repo.git`，`W=$P/worktrees/<名字>`。所有 Git 命令使用绝对路径，避免 `git -C` 把相对路径解释到裸仓库内部。`P` 不存在返回 `project_missing`。
+`P` 为已核对的项目物理绝对路径（`pwd -P`），`R=$P/repo.git`，`W=${P}-worktrees/<名字>`。所有 Git 命令使用绝对路径，避免 `git -C` 把相对路径解释到裸仓库内部。`P` 不存在返回 `project_missing`。
 
 - 只有同步能初始化 `R`：在同级临时目录 `git init --bare`，写入仓库本地配置 `miyabi.workspace=true` 后改名发布，不覆盖已有目标。不同工作树并发首次同步时，未抢先发布的一方校验并复用已发布的仓库。
-- 只接受带此标记的专用裸仓库。已有 `W` 必须是 `R` 登记在该绝对路径的 detached 工作树，顶层为 `W`，`--git-common-dir` 指向 `R`。`R`、`P/worktrees`、`W` 不允许是符号链接（包括断链）。归属不明返回 `target_conflict`，不接管、不覆盖、不删除，`--force` 也不例外。
+- 只接受带此标记的专用裸仓库。已有 `W` 必须是 `R` 登记在该绝对路径的 detached 工作树，顶层为 `W`，`--git-common-dir` 指向 `R`。`R`、`${P}-worktrees`、`W` 不允许是符号链接（包括断链）。归属不明返回 `target_conflict`，不接管、不覆盖、不删除，`--force` 也不例外。
 
 ### 同步
 
@@ -97,13 +97,14 @@ stdout 只输出一个 JSON 对象；失败时为 `{"ok": false, "error": {"code
 
 ### 列出
 
-`--list` 只读，`worktrees` 数组取远端引用与工作树名字的并集。每项返回 `name`、`worktree`、`local`（本地 Git 是否有同名工作树）、`head`（实际检出的 commit）、`ref`（推送到的 commit）和 `state`。缺失的 commit 为 null。状态只描述版本关系，不表示可安全删除或投递：
+`--list` 只读，`worktrees` 数组取远端引用与 R 登记的同级及旧版工作树名字的并集，不扫描其他仓库的工作树。每项返回 `name`、`worktree`、`local`（本地 Git 是否有同名工作树）、`head`（实际检出的 commit）、`ref`（推送到的 commit）和 `state`。缺失的 commit 为 null。状态只描述版本关系，不表示可安全删除或投递：
 
 | `state` | 含义 |
 | --- | --- |
 | `ready` | HEAD 和引用都存在且相同 |
 | `out_of_sync` | 两者存在但不同 |
-| `missing` | 只有引用，工作树目录不存在 |
+| `missing` | 有引用或登记但工作树目录不存在 |
+| `legacy` | 仍登记在 `P/worktrees/<名字>`，同名同步及删除返回 `legacy_worktree`；相关作业全部结束后用 `git worktree move` 迁移，不自动移动 |
 | `unregistered` | 工作树存在，但没有对应的推送引用 |
 
 ### 删除
@@ -180,7 +181,7 @@ git for-each-ref --format='delete %(refname)' refs/miyabi/synced/ | git update-r
 | `dirty_worktree` | 本地有未提交的修改（附 `paths`） | 提交；`--allow-dirty` 只同步 HEAD |
 | `no_commit`、`not_a_repository`、`invalid_name` | 本地状态或参数不对 | 按说明修正 |
 | `project_missing` | `P` 不存在 | 建立或改正路径 |
-| `target_conflict` | `repo.git` 或 `worktrees/<名字>` 处有不是本工具建立的东西 | 查看后问用户；不删除、不覆盖 |
+| `target_conflict` | `repo.git` 或 `${P}-worktrees/<名字>` 处有不是本工具建立的东西 | 查看后问用户；不删除、不覆盖 |
 | `remote_dirty` | 远端工作树有修改（删除时也包括未跟踪、被忽略的文件） | 查看；需要的修改带回本地，其余经用户同意后丢弃或用 `--force` |
 | `checkout_failed` | 检出受阻（包括会覆盖被忽略的文件），或 Git 锁被占用 | 核对 Git 提示，保留有用文件后重试 |
 | `concurrent_update` | 操作期间检测到引用或 HEAD 被其他操作改动 | 停止同名并发操作，核对 `--list` 后再同步 |
@@ -200,7 +201,7 @@ git for-each-ref --format='delete %(refname)' refs/miyabi/synced/ | git update-r
 
 ## 验收场景
 
-- 两个不同名字的工作树可并发首次同步，共用 `P/repo.git`，分别检出到 `P/worktrees/<名字>`，不在裸仓库内部。无变化时不推送；amend、rebase 后再同步，引用、HEAD 和已跟踪文件均正确。
+- 两个不同名字的工作树可并发首次同步，共用 `P/repo.git`，分别检出到 `${P}-worktrees/<名字>`，不在裸仓库内部。无变化时不推送；amend、rebase 后再同步，引用、HEAD 和已跟踪文件均正确。
 - 同步不接受 `--name`；`exp.` 等非法名字返回 `invalid_name`。本地有未提交修改时拒绝，`--allow-dirty` 时结果标 `dirty: true`。
 - 远端暂存或已跟踪文件有修改时拒绝同步。未跟踪和被忽略的文件保留并在 JSON 中列出，挡住检出时返回 `checkout_failed`，原文件不变。
 - 外来裸仓库、普通目录、别的仓库的工作树、符号链接均返回 `target_conflict`，即使 `--remove --force` 也不动它们。

@@ -27,7 +27,10 @@ miyabi-sync --project-dir "$P"           # default SSH alias: miyabi-g
 ```
 
 Use the JSON `worktree` (`W`) and full `commit`. The tool pushes HEAD to
-`P/repo.git` and checks it out detached at `P/worktrees/<local basename>`.
+`P/repo.git` and checks it out detached at `${P}-worktrees/<local basename>`.
+For `P=/work/GROUP/USER/bb-muon`, use `/work/GROUP/USER/bb-muon-worktrees/<name>`,
+never a directory inside `P`. Pass `P` itself to `--project-dir` and PBS.
+`--list` shows only the sync repository's registrations and refs, not other clones' worktrees.
 Same names share a target. Inspect `untracked.paths` with pi-env-mcp **even when
 `changed` is false**: ignored files can also affect imports or configuration.
 `on_remote_branch` refers to local remote-tracking branches, not Miyabi. Keep
@@ -37,6 +40,7 @@ project code, builds or tests on login nodes.
 
 On failure, read `error.code` and `message`:
 
+- `legacy_worktree` (`--list` state `legacy`): do not reuse the name or submit from the old path. After all dependent jobs finish, verify ownership and an absent destination, then use `git -C "$P/repo.git" worktree move "$P/worktrees/$name" "${P}-worktrees/$name"` on Miyabi (create the sibling parent first if absent). Recheck `--list`.
 - `dirty_worktree`: commit first. `--allow-dirty` syncs HEAD without local edits.
 - `remote_dirty`, `checkout_failed`: inspect paths, save useful changes and resolve conflicts before retrying. Never overwrite unknown files (`target_conflict`).
 - `ssh_sessions_full`: close idle MCP clients. After disconnects or `concurrent_update`, confirm prior operations have stopped. Check `--list`: `head` is checked out, `ref` is pushed. Retry sync to finish an interrupted checkout. `ready` means matching versions only.

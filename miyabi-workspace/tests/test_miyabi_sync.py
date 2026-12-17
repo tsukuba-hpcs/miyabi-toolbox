@@ -46,7 +46,7 @@ class SyncTest(unittest.TestCase):
         self.project = self.root / 'work'
         self.project.mkdir()
         self.repo = self.project / 'repo.git'
-        self.tree = self.project / 'worktrees' / 'demo'
+        self.tree = self.root / 'work-worktrees' / 'demo'
         self.log = self.root / 'log'
         ssh = self.root / 'ssh.py'
         ssh.write_text(SSH)
@@ -82,7 +82,8 @@ class SyncTest(unittest.TestCase):
         sub = self.local / 'sub'
         sub.mkdir()
         result = self.sync(cwd=sub)
-        tree = self.project / 'worktrees' / 'demo'
+        tree = self.root / "test ' project-worktrees" / 'demo'
+        self.assertFalse((self.project / 'worktrees').exists())
         self.assertEqual(result['worktree'], str(tree))
         self.assertIsNone(result['previous'])
         self.assertTrue(result['changed'])
@@ -138,6 +139,23 @@ class SyncTest(unittest.TestCase):
         self.assertTrue(self.sync('--allow-dirty')['dirty'])
         self.assertEqual((self.tree / 'file').read_text(), 'one')
         self.assertFalse((self.tree / 'new file').exists())
+
+    def test_shared_sibling_and_legacy_registration(self):
+        other = self.tree.parent / 'foreign'
+        self.git('worktree', 'add', '--detach', other)
+        self.assertEqual(self.sync('--list')['worktrees'], [])
+        self.sync()
+        old = self.project / 'worktrees' / 'demo'
+        old.parent.mkdir()
+        self.git('worktree', 'move', self.tree, old, cwd=self.repo)
+        item, = self.sync('--list')['worktrees']
+        self.assertEqual((item['state'], item['worktree']), ('legacy', str(old)))
+        self.sync(error='legacy_worktree')
+        self.sync('--remove', '--force', error='legacy_worktree')
+        self.assertFalse(self.tree.exists())
+        self.git('worktree', 'move', old, self.tree, cwd=self.repo)
+        self.assertFalse(self.sync()['changed'])
+        self.assertTrue((other / 'file').exists())
 
     def test_remote_dirty(self):
         self.sync()
